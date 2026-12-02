@@ -1,0 +1,26 @@
+# LiteSDR Python 依赖清单（仅包含本项目实际用到的库）
+# 推荐 Python >= 3.10 (Linux x86_64)
+#
+# 快速安装（轻量基础版，默认不含 AI 降噪）:
+#   pip install -r requirements.txt
+#
+# 如需启用 AI 实时神经降噪，请取消下方【AI 降噪可选依赖】的注释，
+# 或手动执行: pip install torch torchaudio einops MPSENet
+# 安装后在 Web 界面「✨ AI 降噪」中按需从网络下载对应权重文件即可。
+#
+# 系统依赖（非 pip 包，一般 Linux 桌面版已自带）:
+#   - 音频输出（三选一）: PipeWire (pw-cat) / PulseAudio (paplay) / ALSA (aplay)
+#   - SDR 驱动: 项目已内置 x86_64 版 RTL-SDR Blog V4 驱动 (lib/librtlsdr.so.0)，
+#     其它架构（如 ARM/树莓派）可安装系统包: sudo apt install librtlsdr0
+
+# === 核心依赖（必需）===
+numpy>=1.26
+scipy>=1.11
+
+# === AI 降噪依赖（可选，默认注释，按需取消注释安装）===
+# 说明: Linux x86_64 下 PyPI 默认安装的 torch 已内置 CUDA 运行时（推荐 NVIDIA GPU）；
+#       无独显/仅 CPU 环境可按需替换为 PyTorch CPU wheel。
+# torch>=2.1
+# torchaudio>=2.1   # 48 kHz 旗舰语音提纯模型 MossFormer2-SE-48K 的 STFT/iSTFT 所需
+# einops>=0.7       # MossFormer2-SE-48K & GTCRN-DNS3 所需
+# MPSENet>=1.0      # 深度降噪模型 MP-SENet-DNS（深度提纯 / 均衡降噪）所需

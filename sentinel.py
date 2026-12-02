@@ -1,0 +1,1470 @@
+"""Autonomous Background Cyclic Monitor (Sentinel) & Raw SigMF IQ Archiving Store.
+
+Features:
+1. Mutually exclusive with manual listening & manual pause.
+2. Fully automatic CFAR/MAD spectrum noise-floor & SNR threshold analysis (per-band & live).
+3. Three clean RF monitoring strategies:
+   - sudden: multi-pass baseline learning + neighbor-tolerant matching +
+     consecutive-frame confirmation to detect genuinely new/surging burst signals.
+   - strong: simple, immediate recording of strong signals above auto strong-threshold.
+   - all_active: sensitive recording of all signals exceeding auto dynamic threshold.
+4. Patrol bands default all OFF, with full manual custom band creation/removal & enable toggles.
+5. Persistent configuration via SettingsStore + dwell-until-end raw SigMF IQ recording.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import queue
+import threading
+import time
+from typing import TYPE_CHECKING, Any, Optional
+
+import numpy as np
+
+from band_scanner import (
+    analyze_spectrum_thresholds,
+    compute_max_hold_psd_db,
+    estimate_adaptive_bandwidth,
+    extract_rf_telemetry,
+    extract_spectrum_peaks,
+)
+from bookmarks import format_frequency
+from dsp import build_complex_decimator_chain, clamp_mode_bandwidth, compute_avg_psd_power, freq_shift_iq
+from gpu_ai import render_demod_preview_wav
+from recording_store import complex_to_ci16_bytes
+from sentinel_store import EventStore, build_patrol_band, load_sigmf_iq, normalize_patrol_bands
+from settings_store import DEFAULT_PATROL_BANDS, SettingsStore, get_default_settings
+
+if TYPE_CHECKING:
+    from gpu_ai import GPUNeuralEngine
+    from radio_engine import RadioEngine
+
+STRATEGY_LABELS = {
+    "sudden": "突发信号",
+    "strong": "强信号即录",
+    "all_active": "灵敏全捕捉",
+}
+VALID_STRATEGIES = tuple(STRATEGY_LABELS.keys())
+VALID_MONITOR_MODES = ("AUTO", "WFM", "NFM", "AM", "USB", "LSB", "CW")
+
+# Sentinel DSP & trigger constants
+_BUCKET_HZ = 25_000
+_BASELINE_TOL_HZ = 30_000
+_SPAN_MARGIN_RATIO = 0.10
+_CHUNK_MARGIN_RATIO = 0.12
+_FALSE_TRIGGER_WINDOW_SEC = 0.45
+_TELEMETRY_MAX_SAMPLES = 720_000
+_TIMELINE_MAX_POINTS = 240
+_TIMELINE_INTERVAL_SEC = 0.25
+
+
+def _band_channel_profile(freq_hz: int) -> tuple[float, float, int, int]:
+    """Return `(lo_off_hz, hi_off_hz, sep_hz, snap_hz)` matched to the radio band of `freq_hz`.
+
+    Note: `sep_hz` is set ~70–80% of nominal channel spacing so adjacent channels
+    (e.g. 5 kHz HF or 12.5 kHz UHF) are never accidentally merged by FFT bin rounding.
+    - HF / MW (<30 MHz): 5 kHz channels -> ±3 kHz window (6 kHz), 3.5 kHz sep, 500 Hz snap
+    - FM Broadcast (87~108.5 MHz): wide channels -> ±90 kHz window (180 kHz), 50 kHz sep, 10 kHz snap
+    - Airband (108.5~137.5 MHz): 25 kHz AM voice -> ±5 kHz window (10 kHz), 15 kHz sep, 2.5 kHz snap
+    - VHF/UHF walkie-talkie / amateur / ISM: 12.5 kHz NFM -> ±6.25 kHz window (12.5 kHz), 10 kHz sep, 2.5 kHz snap
+    """
+    f = int(freq_hz)
+    if f < 30_000_000:
+        return -3_000.0, 3_000.0, 3_500, 500
+    if 87_000_000 <= f <= 108_500_000:
+        return -90_000.0, 90_000.0, 50_000, 10_000
+    if 108_500_000 < f <= 137_500_000:
+        return -5_000.0, 5_000.0, 15_000, 2_500
+    return -6_250.0, 6_250.0, 10_000, 2_500
+
+
+def _bookmark_detect_window(bm: dict[str, Any]) -> tuple[float, float, int]:
+    """Derive exact `(lo_off_hz, hi_off_hz, tol_hz)` detection window from a bookmark's saved mode & bandwidth."""
+    f_hz = int(bm["freq_hz"])
+    mode = str(bm.get("mode", "")).upper()
+    bw_raw = bm.get("bandwidth_hz")
+    if bw_raw is not None:
+        try:
+            bw_num = int(round(float(bw_raw)))
+        except (TypeError, ValueError):
+            bw_num = 0
+    else:
+        bw_num = 0
+    if bw_num <= 0:
+        lo_off, hi_off, sep_hz, _ = _band_channel_profile(f_hz)
+        return lo_off, hi_off, sep_hz
+
+    bw = float(clamp_mode_bandwidth(mode or "NFM", bw_num))
+    if mode == "USB":
+        lo_off, hi_off = 0.0, bw
+    elif mode == "LSB":
+        lo_off, hi_off = -bw, 0.0
+    else:
+        half = bw * 0.5
+        lo_off, hi_off = -half, half
+    tol_hz = max(2_000, min(50_000, int(round((hi_off - lo_off) * 0.6))))
+    return lo_off, hi_off, tol_hz
+
+
+def _capture_sr_for_window(lo_off_hz: float, hi_off_hz: float, src_sr: int) -> int:
+    """Compute conservative complex IQ capture sample rate with generous margin (~1.85x) around
+    `[lo_off_hz, hi_off_hz]` so archived IQ retains adjacent context for offline adaptive demodulation.
+    """
+    max_half = max(abs(float(lo_off_hz)), abs(float(hi_off_hz)))
+    target = int(math.ceil(2.0 * max_half * 1.85))
+    return max(12_000, min(int(src_sr), target))
+
+
+def _demod_bw_for_window(
+    mode: str,
+    detect_window_hz: tuple[float, float],
+    *,
+    sample_rate_hz: Optional[int] = None,
+    audio_rate_hz: int = 48_000,
+) -> int:
+    """Derive demodulation filter bandwidth synced to `detect_window_hz`, clamped to `mode` physical bounds."""
+    win_w = max(300, int(round(float(detect_window_hz[1]) - float(detect_window_hz[0]))))
+    return clamp_mode_bandwidth(mode, win_w, sample_rate_hz=sample_rate_hz, audio_rate_hz=audio_rate_hz)
+
+
+class SentinelAgent:
+    """Smart Background Cyclic Monitor with Automatic CFAR Thresholds & Reliable Strategies."""
+
+    def __init__(
+        self,
+        engine: RadioEngine,
+        ai: GPUNeuralEngine,
+        data_dir: str,
+        settings: Optional[SettingsStore] = None,
+    ) -> None:
+        self.engine = engine
+        self.ai = ai
+        self.store = EventStore(data_dir)
+        self.settings = settings
+
+        self.running = False
+        self.watch_mode = "patrol"  # "patrol" | "monitor_span" | "bookmarks"
+        self.bands: list[dict[str, Any]] = [dict(b) for b in DEFAULT_PATROL_BANDS]
+
+        # Timing parameters (dB floor, SNR threshold & capture/demod BW are 100% auto-synced!)
+        self.hangover_sec: float = 2.5
+        self.max_record_sec: float = 60.0
+        self.min_record_sec: float = 0.6
+        self.cooldown_sec: float = 45.0
+
+        # Mutually exclusive RF trigger strategy: "sudden" | "strong" | "all_active"
+        self.strategy: str = "sudden"
+        self.monitor_audio: bool = True           # Play live demodulated audio when locked & recording
+        self.monitor_mode: str = "AUTO"           # "AUTO" | "WFM" | "NFM" | "AM" | "USB" | "LSB" | "CW"
+
+        # Auto-analyzed RF thresholds (live telemetry, read-only in UI)
+        self._auto_stats: dict[str, Any] = {
+            "floor_db": None,
+            "sigma_db": None,
+            "auto_snr_db": None,
+            "strong_snr_db": None,
+            "auto_min_peak_db": None,
+            "strong_min_peak_db": None,
+            "source_label": "待分析",
+        }
+        self._band_rf_stats: dict[str, dict[str, float]] = {}
+
+        # Reliable environment baseline tracking (exact freq + max/EMA/jitter + neighbor tolerance)
+        self._baseline: list[dict[str, Any]] = []
+        self._baseline_passes: dict[str, int] = {}
+        self._baseline_ready: set[str] = set()
+        self._pending_sudden: dict[int, int] = {}    # 25k bucket -> consecutive frame confirmation count
+
+        self._status_text: str = "待机中（人工模式）"
+        self._phase: str = "idle"
+        self._current_freq_hz: Optional[int] = None
+        self._active_detect_window_hz: Optional[tuple[float, float]] = None
+        self._active_detect_bw_hz: Optional[int] = None
+        self._active_capture_sr_hz: Optional[int] = None
+        self._active_preferred_mode: Optional[str] = None
+        self._recording_sec: float = 0.0
+        self._recording_snr_db: float = 0.0
+        self._events_captured_session: int = 0
+        self._cooldown: dict[int, tuple[float, int]] = {}
+
+        self._stop_evt = threading.Event()
+        self._skip_evt = threading.Event()
+        self._skip_and_ignore = False
+        self._thread: Optional[threading.Thread] = None
+        # Lock hierarchy: NEVER acquire engine locks or perform disk I/O while holding self._lock.
+        self._lock = threading.RLock()
+
+        if self.settings is not None:
+            self._apply_config_dict(self.settings.get_section("sentinel"), persist=False)
+
+    @property
+    def _uses_baseline(self) -> bool:
+        return self.strategy == "sudden"
+
+    @property
+    def phase(self) -> str:
+        return self._phase
+
+    @property
+    def status_text(self) -> str:
+        return self._status_text
+
+    @property
+    def recording_sec(self) -> float:
+        return self._recording_sec
+
+    @property
+    def active_detect_bw_hz(self) -> Optional[int]:
+        return self._active_detect_bw_hz
+
+    @property
+    def active_capture_sr_hz(self) -> Optional[int]:
+        return self._active_capture_sr_hz
+
+    @property
+    def is_stopping(self) -> bool:
+        return self._stop_evt.is_set()
+
+    def resolve_monitor_mode(self, freq_hz: Optional[int] = None) -> str:
+        with self._lock:
+            mm = self.monitor_mode
+            cur_f = self._current_freq_hz
+            pref_m = self._active_preferred_mode
+        if mm != "AUTO":
+            return mm
+        if pref_m:
+            return pref_m
+        f = int(freq_hz if freq_hz is not None else (cur_f or self.engine.tuned_freq_hz))
+        if 87_000_000 <= f <= 108_500_000:
+            return "WFM"
+        if (108_500_000 < f <= 137_500_000) or f < 30_000_000:
+            return "AM"
+        return "NFM"
+
+    def _snapshot_config_locked(self) -> dict[str, Any]:
+        return {
+            "watch_mode": self.watch_mode,
+            "strategy": self.strategy,
+            "monitor_audio": self.monitor_audio,
+            "monitor_mode": self.monitor_mode,
+            "bands": [dict(b) for b in self.bands],
+            "hangover_sec": self.hangover_sec,
+            "max_record_sec": self.max_record_sec,
+            "cooldown_sec": self.cooldown_sec,
+        }
+
+    def _persist_config_snapshot(self, snap: dict[str, Any]) -> None:
+        if self.settings is not None:
+            self.settings.update_section("sentinel", snap)
+
+    def _apply_config_dict(self, cfg: dict[str, Any], persist: bool = False) -> None:
+        audio_changed = False
+        mode_changed = False
+        persist_snap: Optional[dict[str, Any]] = None
+        with self._lock:
+            wm = cfg.get("watch_mode")
+            if wm in ("patrol", "monitor_span", "bookmarks"):
+                if wm != self.watch_mode:
+                    self._clear_baseline_locked()
+                self.watch_mode = wm
+            if "bands" in cfg and cfg["bands"] is not None:
+                self.bands = normalize_patrol_bands(cfg["bands"])
+            if cfg.get("hangover_sec") is not None:
+                self.hangover_sec = max(0.5, min(30.0, float(cfg["hangover_sec"])))
+            if cfg.get("max_record_sec") is not None:
+                self.max_record_sec = max(5.0, min(600.0, float(cfg["max_record_sec"])))
+            if cfg.get("cooldown_sec") is not None:
+                self.cooldown_sec = max(0.0, min(600.0, float(cfg["cooldown_sec"])))
+
+            if cfg.get("monitor_audio") is not None:
+                new_ma = bool(cfg["monitor_audio"])
+                if new_ma != self.monitor_audio:
+                    audio_changed = True
+                self.monitor_audio = new_ma
+            if cfg.get("monitor_mode") is not None:
+                mm = str(cfg["monitor_mode"]).upper()
+                if mm in VALID_MONITOR_MODES:
+                    if mm != self.monitor_mode:
+                        mode_changed = True
+                    self.monitor_mode = mm
+
+            strat = cfg.get("strategy")
+            if strat in VALID_STRATEGIES:
+                if strat != self.strategy:
+                    self._clear_baseline_locked()
+                self.strategy = str(strat)
+
+            if persist:
+                persist_snap = self._snapshot_config_locked()
+            is_running = self.running
+            cur_mon_audio = self.monitor_audio
+            active_win = self._active_detect_window_hz
+
+        if persist_snap is not None:
+            self._persist_config_snapshot(persist_snap)
+
+        if is_running:
+            if mode_changed:
+                eff_mode = self.resolve_monitor_mode()
+                synced_bw = _demod_bw_for_window(eff_mode, active_win) if active_win is not None else None
+                self.engine.apply_sentinel_demod_mode(eff_mode, bandwidth_hz=synced_bw)
+            if audio_changed and not cur_mon_audio:
+                self.engine.flush_sentinel_audio()
+
+    def reset_settings(self) -> dict[str, Any]:
+        defaults = get_default_settings()["sentinel"]
+        with self._lock:
+            self._clear_baseline_locked()
+        self._apply_config_dict(defaults, persist=True)
+        return self.get_status()
+
+    def _clear_baseline_locked(self) -> None:
+        self._baseline.clear()
+        self._baseline_passes.clear()
+        self._baseline_ready.clear()
+        self._pending_sudden.clear()
+        self._cooldown.clear()
+
+    def _get_live_auto_stats(self, running: bool, cached_auto: dict[str, Any]) -> dict[str, Any]:
+        """Return the latest auto-analyzed thresholds, falling back to live spectrum when idle."""
+        if cached_auto.get("auto_snr_db") is not None and running:
+            return cached_auto
+        spec = self.engine.get_latest_spectrum()
+        if spec is not None and spec.size >= 64:
+            margin = int(spec.size * _CHUNK_MARGIN_RATIO)
+            inner = spec[margin : spec.size - margin]
+            st = analyze_spectrum_thresholds(inner)
+            st["source_label"] = "当前实时频谱"
+            return st
+        return cached_auto
+
+    def _active_strategy_summary(self) -> str:
+        return STRATEGY_LABELS.get(self.strategy, self.strategy)
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            snap = {
+                "running": self.running,
+                "phase": self._phase,
+                "watch_mode": self.watch_mode,
+                "strategy": self.strategy,
+                "strategy_label": self._active_strategy_summary(),
+                "monitor_audio": self.monitor_audio,
+                "monitor_mode": self.monitor_mode,
+                "status_text": self._status_text,
+                "current_freq_hz": self._current_freq_hz,
+                "active_detect_bw_hz": self._active_detect_bw_hz,
+                "active_capture_sr_hz": self._active_capture_sr_hz,
+                "capture_bw_mode": "window_sync",
+                "recording_sec": round(self._recording_sec, 1),
+                "recording_snr_db": round(self._recording_snr_db, 1),
+                "hangover_sec": self.hangover_sec,
+                "max_record_sec": self.max_record_sec,
+                "cooldown_sec": self.cooldown_sec,
+                "baseline_count": len(self._baseline),
+                "session_count": self._events_captured_session,
+                "bands": [dict(b) for b in self.bands],
+            }
+            cached_auto = dict(self._auto_stats)
+
+        if snap["running"]:
+            snap["active_demod_mode"] = self.engine.demod.mode
+            snap["active_demod_bw_hz"] = self.engine.demod.bandwidth_hz
+        else:
+            snap["active_demod_mode"] = None
+            snap["active_demod_bw_hz"] = None
+        snap["auto_analysis"] = self._get_live_auto_stats(snap["running"], cached_auto)
+        snap["ignores"] = self.store.list_ignores()
+        return snap
+
+    def configure(
+        self,
+        watch_mode: Optional[str] = None,
+        strategy: Optional[str] = None,
+        monitor_audio: Optional[bool] = None,
+        monitor_mode: Optional[str] = None,
+        bands: Optional[list[dict[str, Any]]] = None,
+        hangover_sec: Optional[float] = None,
+        max_record_sec: Optional[float] = None,
+        cooldown_sec: Optional[float] = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if watch_mode is not None:
+            payload["watch_mode"] = watch_mode
+        if strategy is not None:
+            if strategy not in VALID_STRATEGIES:
+                raise ValueError(f"Unsupported strategy: {strategy}")
+            payload["strategy"] = strategy
+        if monitor_audio is not None:
+            payload["monitor_audio"] = bool(monitor_audio)
+        if monitor_mode is not None:
+            mm = str(monitor_mode).upper()
+            if mm not in VALID_MONITOR_MODES:
+                raise ValueError(f"Unsupported monitor_mode: {monitor_mode}")
+            payload["monitor_mode"] = mm
+        if bands is not None:
+            payload["bands"] = bands
+        if hangover_sec is not None:
+            payload["hangover_sec"] = hangover_sec
+        if max_record_sec is not None:
+            payload["max_record_sec"] = max_record_sec
+        if cooldown_sec is not None:
+            payload["cooldown_sec"] = cooldown_sec
+
+        self._apply_config_dict(payload, persist=True)
+        return self.get_status()
+
+    def add_custom_band(
+        self,
+        start_hz: int,
+        end_hz: int,
+        step_hz: int = 25_000,
+        label: str = "",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        lo, hi = min(int(start_hz), int(end_hz)), max(int(start_hz), int(end_hz))
+        if hi - lo < 10_000:
+            raise ValueError("频段跨度太小（至少需要 10 kHz）")
+        if self.engine.info is not None:
+            lo = max(self.engine.info.freq_min_hz, lo)
+            hi = min(self.engine.info.freq_max_hz, hi)
+            if hi - lo < 10_000:
+                raise ValueError("频段超出当前设备调谐范围")
+        bid = f"custom_{int(time.time() * 1000)}_{lo // 1000}"
+        new_band = build_patrol_band(
+            lo, hi, step_hz=step_hz, label=label, band_id=bid, enabled=enabled, custom=True
+        )
+        with self._lock:
+            self.bands.append(new_band)
+            snap = self._snapshot_config_locked()
+        self._persist_config_snapshot(snap)
+        return self.get_status()
+
+    def remove_band(self, band_id: str) -> dict[str, Any]:
+        with self._lock:
+            self.bands = [b for b in self.bands if not (b.get("id") == band_id and b.get("custom"))]
+            self._baseline_passes.pop(band_id, None)
+            self._baseline_ready.discard(band_id)
+            self._baseline = [e for e in self._baseline if e.get("band_key") != band_id]
+            snap = self._snapshot_config_locked()
+        self._persist_config_snapshot(snap)
+        return self.get_status()
+
+    def reset_baseline(self) -> dict[str, Any]:
+        with self._lock:
+            self._clear_baseline_locked()
+        return self.get_status()
+
+    def start(self) -> dict[str, Any]:
+        with self._lock:
+            if self.running:
+                return self.get_status()
+            if self.engine.sdr is None:
+                raise RuntimeError("未检测到 SDR 设备，请插入 RTL-SDR 并连接后再启动循环监听")
+            watch_mode = self.watch_mode
+            if watch_mode == "patrol" and not any(b.get("enabled") for b in self.bands):
+                raise ValueError("请先勾选至少一个巡逻频段，或添加自定义频段")
+
+        if watch_mode == "bookmarks" and not self.engine.bookmarks.to_dicts():
+            raise ValueError("收藏夹为空，请先收藏频点或切换其他监听方式")
+
+        # Notify engine outside self._lock to maintain strict lock hierarchy
+        self.engine.on_sentinel_start()
+        with self._lock:
+            if self.running:
+                return self.get_status()
+            self._stop_evt.clear()
+            self._skip_evt.clear()
+            self._skip_and_ignore = False
+            self._clear_baseline_locked()
+            self.running = True
+            self._phase = "scanning"
+            self._recording_sec = 0.0
+            self._recording_snr_db = 0.0
+            self._status_text = f"正在启动后台循环监听 ({self._active_strategy_summary()})..."
+            self._thread = threading.Thread(target=self._loop, name="cyclic-monitor", daemon=True)
+            self._thread.start()
+        return self.get_status()
+
+    def stop(self, restore_manual: bool = True) -> dict[str, Any]:
+        self._stop_evt.set()
+        self._skip_evt.set()
+        with self._lock:
+            t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=4.0)
+        with self._lock:
+            was_running = self.running or self._thread is not None
+            self.running = False
+            self._thread = None
+            self._phase = "idle"
+            self._current_freq_hz = None
+            self._active_detect_window_hz = None
+            self._active_detect_bw_hz = None
+            self._active_capture_sr_hz = None
+            self._active_preferred_mode = None
+            self._recording_sec = 0.0
+            self._recording_snr_db = 0.0
+            self._status_text = "已停止（人工模式）"
+        if was_running:
+            self.engine.on_sentinel_stop(restore_manual=restore_manual)
+        return self.get_status()
+
+    def skip_current(self, add_ignore: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if self.running and self._phase == "recording":
+                self._skip_and_ignore = bool(add_ignore)
+                self._skip_evt.set()
+        return self.get_status()
+
+    # ------------------------------------------------------------------
+    # Reliable Multi-Pass Baseline & Trigger Evaluation Helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _bucket(freq_hz: int, bucket_hz: int = _BUCKET_HZ) -> int:
+        step = max(1_000, int(bucket_hz))
+        return int(round(freq_hz / float(step))) * step
+
+    def _in_cooldown(self, freq_hz: int, tol_hz: int = _BUCKET_HZ) -> bool:
+        if self.cooldown_sec <= 0:
+            return False
+        now = time.monotonic()
+        f = int(freq_hz)
+        tol = max(1_000, int(tol_hz))
+        with self._lock:
+            for cf, (ts, ctol) in list(self._cooldown.items()):
+                if (now - ts) >= self.cooldown_sec:
+                    self._cooldown.pop(cf, None)
+                elif abs(f - cf) <= max(tol, ctol):
+                    return True
+            return False
+
+    def _mark_cooldown(self, freq_hz: int, tol_hz: int = _BUCKET_HZ) -> None:
+        with self._lock:
+            self._cooldown[int(freq_hz)] = (time.monotonic(), max(1_000, int(tol_hz)))
+
+    def _update_auto_stats(self, band_key: str, label: str, stats: dict[str, float]) -> dict[str, float]:
+        with self._lock:
+            prev = self._band_rf_stats.get(band_key)
+            if prev is None:
+                merged = dict(stats)
+            else:
+                alpha = 0.35
+                merged = {
+                    "floor_db": round(prev["floor_db"] * (1 - alpha) + stats["floor_db"] * alpha, 1),
+                    "sigma_db": round(prev["sigma_db"] * (1 - alpha) + stats["sigma_db"] * alpha, 2),
+                    "auto_snr_db": round(prev["auto_snr_db"] * (1 - alpha) + stats["auto_snr_db"] * alpha, 1),
+                    "strong_snr_db": round(prev["strong_snr_db"] * (1 - alpha) + stats["strong_snr_db"] * alpha, 1),
+                    "auto_min_peak_db": round(prev["auto_min_peak_db"] * (1 - alpha) + stats["auto_min_peak_db"] * alpha, 1),
+                    "strong_min_peak_db": round(prev["strong_min_peak_db"] * (1 - alpha) + stats["strong_min_peak_db"] * alpha, 1),
+                }
+            self._band_rf_stats[band_key] = merged
+            self._auto_stats = {**merged, "source_label": label}
+            return merged
+
+    def _upsert_baseline(self, freq_hz: int, snr_db: float, band_key: str, tol_hz: int = _BASELINE_TOL_HZ) -> None:
+        """Record or refine a steady background signal with neighbor-tolerant frequency matching."""
+        with self._lock:
+            best = None
+            best_diff = tol_hz + 1
+            for entry in self._baseline:
+                diff = abs(entry["freq_hz"] - freq_hz)
+                if diff <= tol_hz and diff < best_diff:
+                    best = entry
+                    best_diff = diff
+            if best is None:
+                self._baseline.append(
+                    {
+                        "freq_hz": int(freq_hz),
+                        "max_snr": float(snr_db),
+                        "ema_snr": float(snr_db),
+                        "jitter_db": 1.5,
+                        "hits": 1,
+                        "quiet_passes": 0,
+                        "band_key": band_key,
+                    }
+                )
+            else:
+                delta = abs(float(snr_db) - best["ema_snr"])
+                best["ema_snr"] = best["ema_snr"] * 0.72 + float(snr_db) * 0.28
+                best["max_snr"] = max(best["max_snr"] * 0.99, float(snr_db))
+                best["jitter_db"] = max(1.0, min(8.0, best["jitter_db"] * 0.75 + delta * 0.25))
+                best["hits"] += 1
+                best["quiet_passes"] = 0
+
+    def _decay_baseline_region(
+        self,
+        seen_freqs: list[int],
+        f_lo: int,
+        f_hi: int,
+        tol_hz: int = _BASELINE_TOL_HZ,
+        max_quiet: int = 6,
+    ) -> None:
+        with self._lock:
+            kept: list[dict[str, Any]] = []
+            for entry in self._baseline:
+                ef = entry["freq_hz"]
+                if f_lo <= ef <= f_hi:
+                    matched = any(abs(sf - ef) <= tol_hz for sf in seen_freqs)
+                    if matched:
+                        entry["quiet_passes"] = 0
+                        kept.append(entry)
+                    else:
+                        entry["quiet_passes"] += 1
+                        if entry["quiet_passes"] < max_quiet:
+                            kept.append(entry)
+                else:
+                    kept.append(entry)
+            self._baseline = kept
+
+    def _is_sudden_candidate(self, freq_hz: int, snr_db: float, tol_hz: int = _BASELINE_TOL_HZ) -> bool:
+        """Reliable sudden/burst check:
+        1. Neighbor-tolerant matching (±tol_hz) prevents FFT/bucket boundary jitter false triggers.
+        2. Existing baseline carriers only re-trigger if they surge well above max_snr + fading jitter.
+        """
+        with self._lock:
+            matches = [e for e in self._baseline if abs(e["freq_hz"] - freq_hz) <= tol_hz]
+            if not matches:
+                return True
+            ref_max = max(e["max_snr"] for e in matches)
+            ref_jitter = max(e["jitter_db"] for e in matches)
+        surge_margin = max(9.0, 2.5 * ref_jitter)
+        return float(snr_db) >= (ref_max + surge_margin)
+
+    def _should_trigger_candidate(
+        self,
+        freq_hz: int,
+        peak_db: float,
+        snr_db: float,
+        rf_stats: dict[str, float],
+        band_key: str,
+        tol_hz: int = _BASELINE_TOL_HZ,
+    ) -> tuple[bool, str]:
+        """Evaluate the selected mutually-exclusive strategy against automatic CFAR thresholds."""
+        if self.store.is_ignored(freq_hz) or self._in_cooldown(freq_hz, tol_hz=tol_hz):
+            return False, ""
+        auto_snr = rf_stats["auto_snr_db"]
+        auto_min_pk = rf_stats["auto_min_peak_db"]
+        strong_snr = rf_stats["strong_snr_db"]
+        strong_min_pk = rf_stats["strong_min_peak_db"]
+
+        if snr_db < auto_snr or peak_db < auto_min_pk:
+            return False, ""
+
+        with self._lock:
+            strat = self.strategy
+            ready = band_key in self._baseline_ready
+
+        if strat == "all_active":
+            return True, STRATEGY_LABELS["all_active"]
+
+        if strat == "strong":
+            if snr_db >= strong_snr and peak_db >= strong_min_pk:
+                return True, STRATEGY_LABELS["strong"]
+            return False, ""
+
+        if strat == "sudden":
+            if ready and self._is_sudden_candidate(freq_hz, snr_db, tol_hz=tol_hz):
+                return True, STRATEGY_LABELS["sudden"]
+            return False, ""
+
+        return False, ""
+
+    @staticmethod
+    def _measure_chunk_strength(
+        iq: np.ndarray,
+        sr: int,
+        vfo_off_hz: float,
+        pwr_ema: Optional[np.ndarray] = None,
+        detect_window_hz: tuple[float, float] = (-7_500.0, 7_500.0),
+    ) -> tuple[float, float, float, dict[str, float], np.ndarray]:
+        lo_off, hi_off = float(detect_window_hz[0]), float(detect_window_hz[1])
+        win_span = max(500.0, hi_off - lo_off)
+        target_fft = (
+            16384
+            if win_span < 5_000.0
+            else (8192 if win_span < 10_000.0 else (4096 if win_span < 20_000.0 else 2048))
+        )
+        fft_n = min(target_fft, 1 << int(math.floor(math.log2(max(256, iq.size)))))
+        pwr = compute_avg_psd_power(iq, fft_n, max_frames=4)
+        if pwr_ema is not None and pwr_ema.size == pwr.size:
+            pwr_s = 0.78 * pwr_ema + 0.22 * pwr
+        else:
+            pwr_s = pwr
+        db = 10.0 * np.log10(pwr_s + 1e-12)
+
+        bin_hz = sr / float(fft_n)
+        margin = int(fft_n * _CHUNK_MARGIN_RATIO)
+        inner = db[margin : fft_n - margin]
+        stats = analyze_spectrum_thresholds(inner)
+        floor_db = stats["floor_db"]
+
+        center_f = fft_n / 2.0 + vfo_off_hz / bin_hz
+        lo = max(0, int(math.floor(center_f + lo_off / bin_hz)))
+        hi = min(fft_n, int(math.ceil(center_f + hi_off / bin_hz)) + 1)
+        if hi <= lo:
+            cb = max(0, min(fft_n - 1, int(round(center_f))))
+            lo, hi = max(0, cb - 1), min(fft_n, cb + 2)
+        peak_db = float(np.max(db[lo:hi])) if hi > lo else floor_db
+        return peak_db, floor_db, max(0.0, peak_db - floor_db), stats, pwr_s
+
+    def _alloc_capture_paths(self, freq_hz: int) -> tuple[str, str, str, str]:
+        ts_file = time.strftime("%Y%m%d_%H%M%S")
+        base_stem = f"iq_{ts_file}_{freq_hz // 1000}k"
+        base_name = base_stem
+        stem_idx = 2
+        while os.path.exists(os.path.join(self.store.raw_dir, f"{base_name}.sigmf-data")):
+            base_name = f"{base_stem}_{stem_idx}"
+            stem_idx += 1
+        iq_filename = f"{base_name}.sigmf-data"
+        meta_filename = f"{base_name}.sigmf-meta"
+        return (
+            iq_filename,
+            meta_filename,
+            os.path.join(self.store.raw_dir, iq_filename),
+            os.path.join(self.store.raw_dir, meta_filename),
+        )
+
+    def _run_capture_loop(
+        self,
+        iq_path: str,
+        freq_hz: int,
+        sr: int,
+        vfo_off: float,
+        decimators: list[Any],
+        actual_cap_sr: int,
+        detect_window_hz: tuple[float, float] = (-7_500.0, 7_500.0),
+    ) -> dict[str, Any]:
+        stream_q = self.engine.start_iq_stream()
+        vfo_phase = 0.0
+        pwr_ema: Optional[np.ndarray] = None
+        pwr_max: Optional[np.ndarray] = None
+        refined_live_bw = False
+        start_mono = time.monotonic()
+        last_active_mono = start_mono
+        in_hangover = False
+        rearm_streak = 0
+        confirmed_chunks = 0
+        confirmed_active = False
+        peak_db_max = -120.0
+        snr_db_max = 0.0
+        floor_samples: list[float] = []
+        power_timeline: list[dict[str, float]] = []
+        last_timeline_t = -1.0
+        total_iq_samples = 0
+        telemetry_buf: list[np.ndarray] = []
+        telemetry_samples = 0
+        telemetry_cap = min(actual_cap_sr * 3, _TELEMETRY_MAX_SAMPLES)
+        end_reason = "signal_ended"
+
+        try:
+            with open(iq_path, "wb") as f_iq:
+                while not self._stop_evt.is_set() and not self._skip_evt.is_set():
+                    try:
+                        chunk = stream_q.get(timeout=0.3)
+                    except queue.Empty:
+                        continue
+                    if chunk is None or chunk.size == 0:
+                        continue
+
+                    now = time.monotonic()
+                    elapsed = now - start_mono
+                    self._recording_sec = elapsed
+
+                    pk_db, fl_db, snr_db, chunk_stats, pwr_ema = self._measure_chunk_strength(
+                        chunk, sr, vfo_off, pwr_ema=pwr_ema, detect_window_hz=detect_window_hz
+                    )
+                    self._recording_snr_db = snr_db
+                    floor_samples.append(fl_db)
+                    if pk_db > peak_db_max:
+                        peak_db_max = pk_db
+                    if snr_db > snr_db_max:
+                        snr_db_max = snr_db
+
+                    # Smoothed-PSD adaptive thresholds anchored above empirical p99 noise headroom:
+                    # prevents random noise spikes from resetting hangover countdown!
+                    noise_headroom = float(chunk_stats.get("noise_headroom_db", 3.5))
+                    dyn_confirm_snr = max(6.5, chunk_stats["auto_snr_db"], noise_headroom + 2.5)
+                    dyn_release_snr = max(5.0, noise_headroom + 1.8, dyn_confirm_snr * 0.72)
+                    dyn_confirm_pk = max(-105.0, fl_db + dyn_confirm_snr)
+                    dyn_release_pk = max(-108.0, fl_db + dyn_release_snr)
+
+                    above_confirm = (snr_db >= dyn_confirm_snr) and (pk_db >= dyn_confirm_pk)
+                    above_release = (snr_db >= dyn_release_snr) and (pk_db >= dyn_release_pk)
+                    if above_release:
+                        if pwr_max is None or pwr_max.size != pwr_ema.size:
+                            pwr_max = pwr_ema.copy()
+                        else:
+                            np.maximum(pwr_max, pwr_ema, out=pwr_max)
+                    if above_confirm:
+                        confirmed_chunks += 1
+                        if confirmed_chunks >= 2:
+                            confirmed_active = True
+
+                    # One-shot adaptive refinement for live monitor audio once signal stabilizes
+                    # (zero breathing/pumping; honors mode changes cleanly)
+                    if confirmed_active and not refined_live_bw and elapsed >= 0.25 and pwr_max is not None:
+                        refined_live_bw = True
+                        max_db = (10.0 * np.log10(pwr_max + 1e-12)).astype(np.float32, copy=False)
+                        cur_mode = self.resolve_monitor_mode(freq_hz)
+                        est = estimate_adaptive_bandwidth(max_db, sr, vfo_off, cur_mode, freq_hz=freq_hz)
+                        if est["signal_detected"]:
+                            est_bw = int(est["bandwidth_hz"])
+                            cur_bw = int(self.engine.demod.bandwidth_hz)
+                            if abs(est_bw - cur_bw) >= max(300, int(cur_bw * 0.15)):
+                                self.engine.apply_sentinel_demod_mode(cur_mode, bandwidth_hz=est_bw)
+
+                    if not in_hangover:
+                        if above_release:
+                            last_active_mono = now
+                        else:
+                            in_hangover = True
+                            rearm_streak = 0
+                    else:
+                        if above_confirm or (above_release and rearm_streak >= 3):
+                            in_hangover = False
+                            last_active_mono = now
+                            rearm_streak = 0
+                        elif above_release:
+                            rearm_streak += 1
+                        else:
+                            rearm_streak = 0
+
+                    if elapsed - last_timeline_t >= _TIMELINE_INTERVAL_SEC:
+                        last_timeline_t = elapsed
+                        power_timeline.append(
+                            {"t": round(elapsed, 2), "peak_db": round(pk_db, 1), "snr_db": round(snr_db, 1)}
+                        )
+
+                    shifted, vfo_phase = freq_shift_iq(chunk, vfo_off, sr, vfo_phase)
+                    bb = shifted
+                    for dec in decimators:
+                        bb = dec.process(bb)
+                        if bb.size == 0:
+                            break
+                    if bb.size > 0:
+                        f_iq.write(complex_to_ci16_bytes(bb))
+                        total_iq_samples += bb.size
+                        if telemetry_samples < telemetry_cap:
+                            telemetry_buf.append(bb.copy())
+                            telemetry_samples += bb.size
+
+                    silence_for = now - last_active_mono
+                    if not in_hangover:
+                        self._status_text = f"🔴 {freq_hz/1e6:.4f}M +{snr_db:.1f}dB · {elapsed:.1f}s"
+                    else:
+                        self._status_text = (
+                            f"🔴 {freq_hz/1e6:.4f}M · {elapsed:.1f}s · 结束 {silence_for:.1f}/{self.hangover_sec:.1f}s"
+                        )
+
+                    if not confirmed_active and elapsed >= _FALSE_TRIGGER_WINDOW_SEC:
+                        end_reason = "false_trigger"
+                        break
+                    if silence_for >= self.hangover_sec:
+                        end_reason = "signal_ended"
+                        break
+                    if elapsed >= self.max_record_sec:
+                        end_reason = "max_duration"
+                        break
+
+                if self._stop_evt.is_set():
+                    end_reason = "user_stopped"
+                elif self._skip_evt.is_set():
+                    end_reason = "user_skipped"
+        finally:
+            self.engine.stop_iq_stream(stream_q)
+            self._phase = "scanning"
+            self.engine.flush_sentinel_audio()
+
+        return {
+            "end_reason": end_reason,
+            "total_iq_samples": total_iq_samples,
+            "peak_db_max": peak_db_max,
+            "snr_db_max": snr_db_max,
+            "floor_samples": floor_samples,
+            "power_timeline": power_timeline,
+            "telemetry_buf": telemetry_buf,
+            "pwr_max": pwr_max,
+        }
+
+    def _record_signal_until_end(
+        self,
+        freq_hz: int,
+        use_current_span: bool = False,
+        trigger_tag: str = "",
+        band_key: str = "span",
+        detect_window_hz: Optional[tuple[float, float]] = None,
+        tol_hz: Optional[int] = None,
+        preferred_mode: Optional[str] = None,
+    ) -> None:
+        self._skip_evt.clear()
+        self._skip_and_ignore = False
+        self._current_freq_hz = freq_hz
+        self._recording_sec = 0.0
+
+        lo_def, hi_def, sep_def, _ = _band_channel_profile(freq_hz)
+        win_hz = detect_window_hz if detect_window_hz is not None else (lo_def, hi_def)
+        detect_bw_hz = max(300, int(round(float(win_hz[1]) - float(win_hz[0]))))
+        eff_tol = int(tol_hz) if tol_hz is not None else sep_def
+
+        # Apply live monitor demod mode & bandwidth synced directly to the detection window
+        pref_mode_u = str(preferred_mode).upper() if preferred_mode else None
+        with self._lock:
+            self._active_detect_window_hz = win_hz
+            self._active_detect_bw_hz = detect_bw_hz
+            self._active_preferred_mode = pref_mode_u
+        use_mode = self.resolve_monitor_mode(freq_hz)
+        use_bw = _demod_bw_for_window(use_mode, win_hz)
+        self.engine.apply_sentinel_demod_mode(use_mode, bandwidth_hz=use_bw)
+
+        try:
+            if not use_current_span:
+                self._status_text = f"锁定 {freq_hz/1e6:.4f}M [{trigger_tag or '信号'}]"
+                self.engine.tune_internal(freq_hz, recenter=True)
+                vfo_off = 0.0
+                if self._stop_evt.wait(0.08):
+                    return
+            else:
+                center = self.engine.sdr.center_freq_hz if self.engine.sdr else freq_hz
+                vfo_off = float(freq_hz - center)
+                self.engine.set_vfo_display_internal(freq_hz, vfo_off)
+
+            # Enter recording phase AFTER tuning settles so live monitor audio has zero tuning pop
+            self._phase = "recording"
+
+            sr = self.engine.demod.sample_rate_hz
+            target_sr = _capture_sr_for_window(win_hz[0], win_hz[1], sr)
+            decimators, actual_cap_sr = build_complex_decimator_chain(sr, target_sr, min_rate_hz=8_000)
+            with self._lock:
+                self._active_capture_sr_hz = actual_cap_sr
+
+            ts_start_str = time.strftime("%Y-%m-%d %H:%M:%S")
+            ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            iq_filename, meta_filename, iq_path, meta_path = self._alloc_capture_paths(freq_hz)
+
+            cap = self._run_capture_loop(
+                iq_path, freq_hz, sr, vfo_off, decimators, actual_cap_sr, detect_window_hz=win_hz
+            )
+            end_reason = cap["end_reason"]
+            total_iq_samples = cap["total_iq_samples"]
+            duration_sec = total_iq_samples / float(actual_cap_sr) if actual_cap_sr > 0 else 0.0
+            self._mark_cooldown(freq_hz, tol_hz=eff_tol)
+
+            if self._skip_and_ignore:
+                self.store.add_ignore(
+                    freq_hz=freq_hz, tolerance_hz=eff_tol, reason="手动跳过并标定为噪音", source="manual"
+                )
+
+            # User explicitly skipped (with or without noise marking): discard capture without archiving
+            if end_reason == "user_skipped":
+                self.store._remove_file_quietly(iq_path)
+                self._status_text = (
+                    f"🔇 已标噪音并跳过 {freq_hz/1e6:.4f}M"
+                    if self._skip_and_ignore
+                    else f"⏭ 已跳过 {freq_hz/1e6:.4f}M"
+                )
+                return
+
+            min_samples = max(512, int(actual_cap_sr * 0.25))
+            if end_reason == "false_trigger" or duration_sec < self.min_record_sec or total_iq_samples < min_samples:
+                self.store._remove_file_quietly(iq_path)
+                self._status_text = f"忽略瞬态毛刺 {freq_hz/1e6:.4f}M"
+                return
+
+            self._archive_capture(
+                freq_hz=freq_hz,
+                src_sr=sr,
+                vfo_off=vfo_off,
+                actual_cap_sr=actual_cap_sr,
+                duration_sec=duration_sec,
+                ts_start_str=ts_start_str,
+                ts_iso=ts_iso,
+                iq_filename=iq_filename,
+                meta_filename=meta_filename,
+                iq_path=iq_path,
+                meta_path=meta_path,
+                trigger_tag=trigger_tag,
+                band_key=band_key,
+                detect_window_hz=win_hz,
+                detect_bw_hz=detect_bw_hz,
+                demod_mode_used=self.resolve_monitor_mode(freq_hz),
+                cap=cap,
+            )
+        finally:
+            with self._lock:
+                self._active_detect_window_hz = None
+                self._active_detect_bw_hz = None
+                self._active_capture_sr_hz = None
+                self._active_preferred_mode = None
+
+    def _archive_capture(
+        self,
+        *,
+        freq_hz: int,
+        src_sr: int,
+        vfo_off: float,
+        actual_cap_sr: int,
+        duration_sec: float,
+        ts_start_str: str,
+        ts_iso: str,
+        iq_filename: str,
+        meta_filename: str,
+        iq_path: str,
+        meta_path: str,
+        trigger_tag: str,
+        band_key: str,
+        detect_window_hz: tuple[float, float],
+        detect_bw_hz: int,
+        demod_mode_used: str,
+        cap: dict[str, Any],
+    ) -> None:
+        end_reason = cap["end_reason"]
+        peak_db_max = cap["peak_db_max"]
+        snr_db_max = cap["snr_db_max"]
+        floor_samples = cap["floor_samples"]
+        telemetry_buf = cap["telemetry_buf"]
+        pwr_max = cap.get("pwr_max")
+
+        tel_iq = np.concatenate(telemetry_buf) if telemetry_buf else np.empty(0, dtype=np.complex64)
+        telemetry = extract_rf_telemetry(tel_iq, actual_cap_sr, freq_hz)
+        telemetry["power_timeline"] = cap["power_timeline"][:_TIMELINE_MAX_POINTS]
+        telemetry["peak_db_max"] = round(peak_db_max, 1)
+        telemetry["snr_db_max"] = round(snr_db_max, 1)
+        telemetry["trigger_strategy"] = trigger_tag or "自动"
+        telemetry["detect_bw_hz"] = int(detect_bw_hz)
+        telemetry["detect_window_hz"] = [round(float(detect_window_hz[0]), 1), round(float(detect_window_hz[1]), 1)]
+        mode_u = str(demod_mode_used).upper()
+        telemetry["demod_mode"] = mode_u
+
+        # Full-recording Max-Hold PSD adaptive bandwidth (accurate across widest speech excursion + neighbor valleys)
+        if pwr_max is not None and pwr_max.size >= 64:
+            max_db = (10.0 * np.log10(pwr_max + 1e-12)).astype(np.float32, copy=False)
+            ad = estimate_adaptive_bandwidth(max_db, src_sr, vfo_off, mode_u, freq_hz=freq_hz)
+        elif tel_iq.size >= 512:
+            max_db = compute_max_hold_psd_db(tel_iq, 4096, max_frames=32)
+            ad = estimate_adaptive_bandwidth(max_db, actual_cap_sr, 0.0, mode_u, freq_hz=freq_hz)
+        else:
+            ad = {"signal_detected": False, "adj_limited": False}
+        auto_bw_hz = (
+            int(ad["bandwidth_hz"])
+            if ad.get("signal_detected")
+            else _demod_bw_for_window(mode_u, detect_window_hz)
+        )
+        telemetry["auto_bw_hz"] = auto_bw_hz
+        telemetry["adj_limited"] = bool(ad.get("adj_limited", False))
+
+        med_floor = float(np.median(floor_samples)) if floor_samples else telemetry.get("noise_floor_db", -90.0)
+        telemetry["noise_floor_db"] = round(med_floor, 1)
+
+        # Absorb persistent signal into baseline so sudden strategy won't repeatedly re-trigger on it
+        if end_reason == "max_duration":
+            self._upsert_baseline(freq_hz, snr_db_max, band_key)
+
+        telemetry["end_reason"] = end_reason
+        info = self.engine.info
+        sigmf_meta = {
+            "global": {
+                "core:datatype": "ci16_le",
+                "core:sample_rate": int(actual_cap_sr),
+                "core:version": "1.0.0",
+                "core:hw": f"{info.device_name} ({info.tuner_name})" if info else "RTL-SDR",
+                "core:recorder": "LiteSDR Cyclic Monitor",
+                "core:description": f"Raw baseband IQ capture at {format_frequency(freq_hz)} ({duration_sec:.2f}s, +{snr_db_max:.1f} dB SNR)",
+                "litesdr:gain_db": self.engine.sdr.gain_db if self.engine.sdr else None,
+                "litesdr:ppm": self.engine.sdr.ppm if self.engine.sdr else 0.0,
+                "litesdr:end_reason": end_reason,
+                "litesdr:trigger_strategy": trigger_tag,
+                "litesdr:detect_bw_hz": int(detect_bw_hz),
+                "litesdr:auto_bw_hz": int(auto_bw_hz),
+                "litesdr:detect_window_hz": telemetry["detect_window_hz"],
+                "litesdr:demod_mode": mode_u,
+                "litesdr:telemetry": telemetry,
+            },
+            "captures": [{"core:sample_start": 0, "core:frequency": int(freq_hz), "core:datetime": ts_iso}],
+            "annotations": [],
+        }
+        with open(meta_path, "w", encoding="utf-8") as fm:
+            json.dump(sigmf_meta, fm, ensure_ascii=False, indent=2)
+
+        file_size = os.path.getsize(iq_path) if os.path.isfile(iq_path) else 0
+        self.store.add_capture(
+            created_at=ts_start_str,
+            ended_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            freq_hz=freq_hz,
+            sample_rate_hz=actual_cap_sr,
+            duration_sec=duration_sec,
+            peak_db=peak_db_max,
+            noise_floor_db=med_floor,
+            snr_db=snr_db_max,
+            occupied_bw_hz=float(telemetry.get("occupied_bw_hz", 0.0)),
+            end_reason=end_reason,
+            iq_file=iq_filename,
+            meta_file=meta_filename,
+            file_size_bytes=file_size,
+            telemetry=telemetry,
+        )
+        self._events_captured_session += 1
+        self._status_text = f"✅ 已录 {freq_hz/1e6:.4f}M ({duration_sec:.1f}s)"
+
+    def demodulate_capture_preview(
+        self,
+        ev_id: str,
+        mode: str = "NFM",
+        bandwidth_hz: Optional[int] = None,
+        denoise: bool = False,
+        denoise_profile: str = "mpsenet_purify",
+        denoise_strength: float = 0.92,
+        max_sec: float = 120.0,
+    ) -> dict[str, Any]:
+        key = str(ev_id)
+        ev = self.store.get_event(key)
+        if not ev:
+            raise ValueError(f"Capture {key} not found")
+        iq_path = os.path.join(self.store.raw_dir, ev["iq_file"])
+        if not os.path.isfile(iq_path):
+            raise FileNotFoundError("原始 IQ 文件不存在")
+
+        sr = int(ev["sample_rate_hz"])
+        iq = load_sigmf_iq(iq_path, max_samples=int(sr * max(1.0, min(180.0, float(max_sec)))))
+        if iq.size < 256:
+            raise ValueError("IQ 文件内容为空")
+
+        mode_u = mode.upper()
+        if bandwidth_hz is not None:
+            eff_bw = int(bandwidth_hz)
+        else:
+            tel = ev["telemetry"]
+            if mode_u == tel.get("demod_mode") and tel.get("auto_bw_hz"):
+                eff_bw = int(round(float(tel["auto_bw_hz"])))
+            else:
+                max_db = compute_max_hold_psd_db(iq, 4096, max_frames=32)
+                ad = estimate_adaptive_bandwidth(max_db, sr, 0.0, mode_u, freq_hz=int(ev["freq_hz"]))
+                eff_bw = int(ad["bandwidth_hz"])
+
+        tag = self.store.clip_filename(key)
+        out_path = os.path.join(self.store.clips_dir, tag)
+
+        # Denoise and write to temp file BEFORE removing old clips, then atomically replace
+        n_frames, used_bw, eff_strength, prof_label = render_demod_preview_wav(
+            iq,
+            sr,
+            out_path,
+            mode=mode_u,
+            bandwidth_hz=eff_bw,
+            vfo_offset_hz=0.0,
+            denoise=bool(denoise),
+            denoise_profile=denoise_profile,
+            denoise_strength=denoise_strength,
+            ai=self.ai,
+            on_before_replace=lambda: self.store.remove_clips(key),
+        )
+
+        dur_sec = round(n_frames / 48_000.0, 1)
+        result = {
+            "id": key,
+            "mode": mode_u,
+            "bandwidth_hz": used_bw,
+            "denoise": bool(denoise),
+            "denoise_profile": denoise_profile,
+            "denoise_profile_label": prof_label,
+            "denoise_strength": round(eff_strength, 3),
+            "audio_url": f"/api/clips/{tag}?t={int(time.time() * 1000)}",
+            "duration_sec": dur_sec,
+            "has_meta": True,
+        }
+        self.store.set_event_preview(key, result)
+        return result
+
+    # ------------------------------------------------------------------
+    # Cyclic Monitoring Loops with Automatic CFAR Thresholds & Reliable Baseline
+    # ------------------------------------------------------------------
+    def _loop(self) -> None:
+        while not self._stop_evt.is_set():
+            try:
+                wm = self.watch_mode
+                if wm == "monitor_span":
+                    self._step_monitor_span()
+                elif wm == "bookmarks":
+                    self._step_bookmarks()
+                else:
+                    self._step_patrol()
+            except Exception as exc:
+                self._status_text = f"循环监听异常: {exc}"
+                self._stop_evt.wait(1.5)
+
+    @staticmethod
+    def _extract_span_peaks(
+        spec: np.ndarray,
+        center: int,
+        sr: int,
+        rf_stats: dict[str, float],
+        min_snr_db: float,
+        min_sep_hz: int = _BUCKET_HZ,
+        snap_hz: int = 2_500,
+    ) -> list[tuple[int, float, float]]:
+        floor_db = rf_stats["floor_db"]
+        min_pk = max(-108.0, floor_db + min_snr_db)
+        entries = extract_spectrum_peaks(
+            spec,
+            center,
+            sr,
+            min_snr_db,
+            margin_ratio=_SPAN_MARGIN_RATIO,
+            floor_db=floor_db,
+            min_peak_db=min_pk,
+            min_sep_hz=min_sep_hz,
+        )
+        step = max(100, int(snap_hz))
+        return [(int(round(e["freq_hz"] / step) * step), float(e["power_db"]), float(e["snr_db"])) for e in entries]
+
+    def _step_monitor_span(self) -> None:
+        self._phase = "scanning"
+        self._current_freq_hz = None
+        spec = self.engine.get_latest_spectrum()
+        if spec is None or self.engine.sdr is None:
+            self._stop_evt.wait(0.25)
+            return
+        center = self.engine.sdr.center_freq_hz
+        sr = self.engine.sdr.sample_rate_hz
+        lo_off, hi_off, sep_hz, snap_hz = _band_channel_profile(center)
+        tol_hz = max(sep_hz, int(round(sep_hz * 1.2)))
+        n = spec.size
+        margin = int(n * _SPAN_MARGIN_RATIO)
+        inner = spec[margin : n - margin]
+        rf_stats = self._update_auto_stats("span", "当前视宽", analyze_spectrum_thresholds(inner))
+
+        # Multi-frame baseline learning (6 frames over ~2.1s) for reliable sudden detection
+        if self._uses_baseline and ("span" not in self._baseline_ready):
+            req_passes = 6
+            done = self._baseline_passes.get("span", 0)
+            sub_snr = max(4.5, rf_stats["auto_snr_db"] * 0.55)
+            peaks = self._extract_span_peaks(
+                spec, center, sr, rf_stats, min_snr_db=sub_snr, min_sep_hz=sep_hz, snap_hz=snap_hz
+            )
+            for f_hz, _val, snr in peaks:
+                self._upsert_baseline(f_hz, snr, "span", tol_hz=tol_hz)
+            done += 1
+            with self._lock:
+                self._baseline_passes["span"] = done
+                self._status_text = f"基线学习 ({done}/{req_passes}) · 当前视宽"
+                if done >= req_passes:
+                    self._baseline_ready.add("span")
+                    self._status_text = f"守候中 · 当前视宽 [{self._active_strategy_summary()}]"
+            self._stop_evt.wait(0.35)
+            return
+
+        sub_snr = max(4.5, rf_stats["auto_snr_db"] * 0.65)
+        all_peaks = self._extract_span_peaks(
+            spec, center, sr, rf_stats, min_snr_db=sub_snr, min_sep_hz=sep_hz, snap_hz=snap_hz
+        )
+
+        # Slowly decay baseline entries that genuinely disappeared over 12 consecutive checks
+        if self._uses_baseline:
+            seen_freqs = [f for f, _, _ in all_peaks]
+            self._decay_baseline_region(
+                seen_freqs,
+                int(center - sr * 0.42),
+                int(center + sr * 0.42),
+                tol_hz=tol_hz,
+                max_quiet=12,
+            )
+
+        self._status_text = f"守候中 · 当前视宽 [{self._active_strategy_summary()}]"
+
+        # Evaluate candidates
+        all_peaks.sort(key=lambda x: x[2], reverse=True)
+        active_sudden_buckets: set[int] = set()
+        for f_hz, val, snr in all_peaks:
+            ok, tag = self._should_trigger_candidate(f_hz, val, snr, rf_stats, "span", tol_hz=tol_hz)
+            if not ok:
+                continue
+            if self._uses_baseline:
+                # Require 2 consecutive frames to eliminate single-frame RF spikes
+                b = self._bucket(f_hz, bucket_hz=sep_hz)
+                active_sudden_buckets.add(b)
+                cnt = self._pending_sudden.get(b, 0) + 1
+                self._pending_sudden[b] = cnt
+                if cnt < 2:
+                    continue
+                self._pending_sudden.pop(b, None)
+            sig_lo, sig_hi, sig_sep, _ = _band_channel_profile(f_hz)
+            sig_tol = max(sig_sep, int(round(sig_sep * 1.2)))
+            self._record_signal_until_end(
+                f_hz,
+                use_current_span=True,
+                trigger_tag=tag,
+                band_key="span",
+                detect_window_hz=(sig_lo, sig_hi),
+                tol_hz=sig_tol,
+            )
+            return
+
+        for b in list(self._pending_sudden.keys()):
+            if b not in active_sudden_buckets:
+                self._pending_sudden.pop(b, None)
+
+        self._stop_evt.wait(0.25)
+
+    def _step_bookmarks(self) -> None:
+        bms = self.engine.bookmarks.to_dicts()
+        if not bms:
+            self._status_text = "收藏夹为空，请先收藏频点或切换至多频段巡逻"
+            self._stop_evt.wait(1.0)
+            return
+
+        req_passes = 2
+        learning = self._uses_baseline and ("bookmarks" not in self._baseline_ready)
+        pass_no = self._baseline_passes.get("bookmarks", 0) + 1
+
+        for bm in bms:
+            if self._stop_evt.is_set():
+                return
+            f_hz = int(bm["freq_hz"])
+            lo_off, hi_off, bm_tol = _bookmark_detect_window(bm)
+            if not learning and (self.store.is_ignored(f_hz) or self._in_cooldown(f_hz, tol_hz=bm_tol)):
+                continue
+            self._phase = "scanning"
+            self._current_freq_hz = f_hz
+            self._status_text = (
+                f"基线学习 ({pass_no}/{req_passes}) · 收藏夹"
+                if learning
+                else f"轮询收藏 · {bm['name']} ({f_hz/1e6:.3f}M)"
+            )
+            self.engine.tune_internal(f_hz, recenter=True)
+            if self._stop_evt.wait(0.20):
+                return
+            spec = self.engine.get_latest_spectrum()
+            if spec is None:
+                continue
+            n = spec.size
+            margin = int(n * _CHUNK_MARGIN_RATIO)
+            inner = spec[margin : n - margin]
+            rf_stats = self._update_auto_stats(f"bm_{f_hz}", bm["name"], analyze_spectrum_thresholds(inner))
+            floor_db = rf_stats["floor_db"]
+            bin_hz = self.engine.demod.sample_rate_hz / float(n)
+            center_hz = self.engine.sdr.center_freq_hz if self.engine.sdr else f_hz
+            mid = n / 2.0 + (f_hz - center_hz) / bin_hz
+            lo_bin = max(0, int(math.floor(mid + lo_off / bin_hz)))
+            hi_bin = min(n, int(math.ceil(mid + hi_off / bin_hz)) + 1)
+            if hi_bin <= lo_bin:
+                cb = max(0, min(n - 1, int(round(mid))))
+                lo_bin, hi_bin = max(0, cb - 1), min(n, cb + 2)
+            peak_db = float(np.max(spec[lo_bin:hi_bin]))
+            snr = max(0.0, peak_db - floor_db)
+
+            if learning:
+                if snr >= max(4.5, rf_stats["auto_snr_db"] * 0.55):
+                    self._upsert_baseline(f_hz, snr, "bookmarks", tol_hz=bm_tol)
+                continue
+
+            ok, tag = self._should_trigger_candidate(f_hz, peak_db, snr, rf_stats, "bookmarks", tol_hz=bm_tol)
+            if ok:
+                self._record_signal_until_end(
+                    f_hz,
+                    use_current_span=False,
+                    trigger_tag=tag,
+                    band_key="bookmarks",
+                    detect_window_hz=(lo_off, hi_off),
+                    tol_hz=bm_tol,
+                    preferred_mode=bm.get("mode"),
+                )
+            elif self._uses_baseline:
+                if snr >= max(4.5, rf_stats["auto_snr_db"] * 0.65):
+                    self._upsert_baseline(f_hz, snr, "bookmarks", tol_hz=bm_tol)
+                else:
+                    self._decay_baseline_region([], f_hz - bm_tol, f_hz + bm_tol, tol_hz=bm_tol, max_quiet=6)
+
+        if learning:
+            with self._lock:
+                self._baseline_passes["bookmarks"] = pass_no
+                if pass_no >= req_passes:
+                    self._baseline_ready.add("bookmarks")
+
+    def _step_patrol(self) -> None:
+        with self._lock:
+            active_bands = [dict(b) for b in self.bands if b.get("enabled")]
+        if not active_bands:
+            self._status_text = "请至少勾选一个巡逻频段（默认全关）或手动添加频段"
+            self._stop_evt.wait(1.0)
+            return
+
+        for band in active_bands:
+            if self._stop_evt.is_set():
+                return
+            self._phase = "scanning"
+            self._current_freq_hz = None
+            band_id = str(band.get("id", band.get("label", "")))
+            label = band.get("label", "")
+            b_lo, b_hi = int(band["start_hz"]), int(band["end_hz"])
+            lo_off, hi_off, band_sep, _ = _band_channel_profile((b_lo + b_hi) // 2)
+            b_step = int(band.get("step_hz", band_sep))
+            tol_hz = max(band_sep, int(round(b_step * 0.85)))
+
+            req_passes = 2 if (b_hi - b_lo) > 5_000_000 else 3
+            learning = self._uses_baseline and (band_id not in self._baseline_ready)
+            pass_no = self._baseline_passes.get(band_id, 0) + 1
+
+            self._status_text = (
+                f"基线学习 ({pass_no}/{req_passes}) · {label}"
+                if learning
+                else f"巡逻中 · {label}"
+            )
+
+            stations, band_rf = self.engine.scan_band_auto_internal(
+                start_hz=b_lo,
+                end_hz=b_hi,
+                step_hz=b_step,
+                snr_scale=0.60 if learning else 1.0,
+                restore_prev=False,
+            )
+            rf_stats = self._update_auto_stats(band_id, label, band_rf)
+
+            if learning:
+                for st in stations:
+                    self._upsert_baseline(int(st["freq_hz"]), float(st["snr_db"]), band_id, tol_hz=tol_hz)
+                with self._lock:
+                    self._baseline_passes[band_id] = pass_no
+                    if pass_no >= req_passes:
+                        self._baseline_ready.add(band_id)
+                self._stop_evt.wait(0.20)
+                continue
+
+            if self._uses_baseline:
+                seen_freqs = [int(st["freq_hz"]) for st in stations]
+                self._decay_baseline_region(seen_freqs, b_lo, b_hi, tol_hz=tol_hz, max_quiet=6)
+
+            candidates: list[tuple[dict[str, Any], str]] = []
+            for st in stations:
+                f_hz = int(st["freq_hz"])
+                pk_db = float(st["power_db"])
+                snr_db = float(st["snr_db"])
+                local_stats = st.get("auto_stats") or rf_stats
+                ok, tag = self._should_trigger_candidate(f_hz, pk_db, snr_db, local_stats, band_id, tol_hz=tol_hz)
+                if ok:
+                    candidates.append((st, tag))
+                elif self._uses_baseline and not self._is_sudden_candidate(f_hz, snr_db, tol_hz=tol_hz):
+                    self._upsert_baseline(f_hz, snr_db, band_id, tol_hz=tol_hz)
+
+            candidates.sort(key=lambda pair: float(pair[0]["snr_db"]), reverse=True)
+
+            for st, tag in candidates[:4]:
+                if self._stop_evt.is_set():
+                    return
+                st_freq = int(st["freq_hz"])
+                sig_lo, sig_hi, sig_sep, _ = _band_channel_profile(st_freq)
+                sig_tol = max(sig_sep, int(round(b_step * 0.85)))
+                self._record_signal_until_end(
+                    st_freq,
+                    use_current_span=False,
+                    trigger_tag=tag,
+                    band_key=band_id,
+                    detect_window_hz=(sig_lo, sig_hi),
+                    tol_hz=sig_tol,
+                )
+                if self._stop_evt.wait(0.15):
+                    return
+
+            self._stop_evt.wait(0.30)

@@ -1,0 +1,35 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime recordings, settings, bookmarks & Sentinel captured data
+recordings/
+sentinel_data/
+settings.json
+bookmarks.json
+*.wav
+*.iq
+*.cu8
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# AI model weights (downloaded on demand via Web UI, never committed)
+models/*.tar
+models/*.jit
+models/*.pt
+models/*.pth
+models/*.ckpt
+models/*.onnx
+models/*.safetensors
+models/*.bin
+models/*.tmp
+
+# Editor / OS junk
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*.swo

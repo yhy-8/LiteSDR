@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LiteSDR · RTL-SDR 工作台</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="app">
+  <!-- Header with 3 Peer-Level Workspace Tabs -->
+  <div class="topbar">
+    <div class="brand">
+      <span id="connDot" class="dot"></span>
+      <span>LiteSDR</span>
+      <div class="nav-tabs">
+        <button class="nav-tab active" data-page="live">📻 实时监听</button>
+        <button class="nav-tab" id="tabSentinel" data-page="sentinel">🛡️ 循环监听</button>
+        <button class="nav-tab" id="tabReplay" data-page="replay">📼 录制复现</button>
+      </div>
+      <span class="tip-wrap tip-below">
+        <span id="devBadge" class="pill" style="cursor:help;">连接设备...</span>
+        <span id="devInfoTip" class="tip-box">正在获取设备与频谱信息...</span>
+      </span>
+      <button id="btnReconnect" style="display:none;padding:2px 8px;font-size:11px;" title="检测并连接已插入的 RTL-SDR 设备">🔄 重连</button>
+      <span id="gpuBadge" class="pill" style="display:none">GPU</span>
+    </div>
+    <div class="topbar-right">
+      <div class="top-vol" title="全局音量与静音设置（作用于实时监听、循环监听与录制复现三个界面；支持滑块或滚轮调整）">
+        <button id="btnMute" title="全局静音开关 (空格键)"><svg class="vol-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button>
+        <input id="rngVol" type="range" min="0" max="200" value="80">
+        <span id="valVol" class="val">80%</span>
+      </div>
+      <div id="aiDropWrap" class="ai-drop-wrap">
+        <button id="btnAiTogglePop" title="展开 AI 降噪设置（开关、模型选择与按需下载）">✨ AI 降噪 ▾</button>
+        <div id="aiPopover" class="ai-popover">
+          <div class="hw-box" style="gap:9px;padding:10px 11px;">
+            <div class="hw-row">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="hw-box-title">✨ 全局 AI 降噪</span>
+                <span id="aiPopRuntime" class="pill" style="padding:1px 6px;font-size:10px;">--</span>
+              </div>
+              <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--text);font-weight:600;">
+                <input id="chkAiDenoise" type="checkbox"> 开启
+              </label>
+            </div>
+            <div class="hw-row">
+              <span>降噪强度</span>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <input id="inpDenoiseStr" class="free-num" type="number" min="20" max="100" step="1" value="92" style="width:52px;padding:2px 6px;font-size:12px;text-align:right;" title="全局 AI 降噪混合强度：支持直接输入、滚轮或↑/↓键调整 (Shift微调1%)">
+                <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">%</span>
+              </div>
+            </div>
+            <div id="aiDepHint" class="ai-dep-hint">
+              <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;">缺可选库: <code id="aiInstallCmd">pip install torch einops MPSENet</code></span>
+              <button id="btnCopyAiCmd" style="padding:2px 6px;font-size:10px;flex-shrink:0;">复制</button>
+            </div>
+            <div id="aiProfileList" class="ai-p-list"></div>
+            <div id="aiVadFoot" class="ai-vad-foot"></div>
+          </div>
+        </div>
+      </div>
+      <button id="btnSysSettings" title="全局系统设置：硬件射频、增益校准与参数重置">⚙️ 系统设置</button>
+    </div>
+  </div>
+
+  <!-- ==================== PAGE 1: LIVE MANUAL CONSOLE ==================== -->
+  <div id="page-live" class="page active">
+    <div id="mutexBanner" class="mutex-banner">
+      <div style="display:flex;align-items:center;gap:8px;font-size:12px;min-width:0;flex:1;">
+        <strong style="white-space:nowrap;">🛡️ 后台循环监听运行中</strong>
+        <span id="mutexStatus" style="font-family:var(--mono);color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">巡检中...</span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button id="btnBannerGotoSentinel" class="active">打开循环监听页</button>
+        <button id="btnBannerStop" class="danger">■ 停止并切回人工</button>
+      </div>
+    </div>
+
+    <!-- Tuner Deck -->
+    <div id="tunerDeck" class="tuner">
+      <div class="freq-box">
+        <div id="freqReadout" class="freq-readout" title="鼠标悬停在任意数字上滚动滚轮即可按该位精确步进调频"></div>
+        <div class="freq-sub">
+          <input id="freqInput" class="freq-input" type="text" placeholder="输入频率如 98.5 / 433.92M" title="支持 98.5 / 433.92M / 145000k (快捷键 F)">
+          <button id="btnGoFreq">跳转</button>
+          <span id="vfoOffsetTxt" style="font-family:var(--mono);font-size:11px;color:var(--muted);">VFO 0k</span>
+          <span id="centerFreqTxt" style="font-family:var(--mono);font-size:11px;color:var(--muted);">中心 -- MHz</span>
+        </div>
+      </div>
+
+      <div class="mode-group">
+        <div id="modePills" class="mode-pills"></div>
+        <div class="tune-actions">
+          <button id="btnPause" title="人工模式下暂停/恢复接收与瀑布图；若正在连续录制会自动保存并切回预录制 (快捷键 P)">⏸ 暂停</button>
+          <button id="btnScanModal" title="快速扫描频段并列出强信号台">🔍 扫台</button>
+          <button id="btnHelp" title="实时监听快捷键与操作说明">?</button>
+        </div>
+      </div>
+
+      <div class="smeter-box">
+        <div class="smeter-head">
+          <span>信号强度</span>
+          <span id="sigText" style="color:var(--green)">-- dB</span>
+        </div>
+        <div class="smeter-bar">
+          <div id="smeterFill" class="smeter-fill"></div>
+          <div id="smeterSql" class="smeter-sql"></div>
+        </div>
+        <div class="smeter-scale">
+          <span>-95</span><span>-75</span><span>-55</span><span>-35</span><span>-15 dB</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Spectrum & Waterfall (1x = Full Device Max Span; Zoom 1x ~ 32x) -->
+    <div class="stage">
+      <div class="stage-toolbar">
+        <div class="grp">
+          <span>调谐</span>
+          <div class="seg-toggle">
+            <button id="btnTuneFree" class="active">自由选区</button>
+            <button id="btnTuneCenter">居中锁定</button>
+          </div>
+          <span>缩放</span>
+          <input id="inpLiveZoom" class="free-num" type="number" min="1" max="32" step="0.1" value="1.0" style="width:54px;padding:2px 5px;font-size:11px;" title="无损缩放倍率 (1× ~ 32×)：支持直接输入、滚轮或↑/↓键调整 (Shift微调0.1×，双击恢复1×)">
+          <span style="font-family:var(--mono);font-size:11px;color:var(--accent);">×</span>
+        </div>
+        <div class="grp">
+          <span>亮度</span>
+          <input id="inpDbMin" class="free-num" type="number" min="-115" max="-20" step="1" value="-98" style="width:46px;padding:2px 5px;font-size:11px;" title="瀑布图亮度下限 (dB)：支持直接输入、滚轮或↑/↓键调整 (Shift微调1 dB)">
+          <span>~</span>
+          <input id="inpDbMax" class="free-num" type="number" min="-105" max="0" step="1" value="-25" style="width:46px;padding:2px 5px;font-size:11px;" title="瀑布图亮度上限 (dB)：支持直接输入、滚轮或↑/↓键调整 (Shift微调1 dB)">
+          <span style="font-family:var(--mono);font-size:10px;color:var(--muted);">dB</span>
+          <button id="btnAutoRange">自动</button>
+          <span id="fpsBadge" style="font-family:var(--mono)">-- fps</span>
+        </div>
+      </div>
+      <div id="canvasWrap" class="canvas-wrap">
+        <canvas id="wfCanvas"></canvas>
+        <canvas id="specCanvas"></canvas>
+        <div id="pausedOverlay" class="paused-overlay">⏸ 已暂停 · 画面冻结（可缩放瀑布图或保存预录 · 按 P 恢复）</div>
+        <div id="offlineOverlay" class="offline-overlay">
+          <div class="offline-card">
+            <div class="offline-card-title">📡 未检测到 SDR 设备 · 离线模式</div>
+            <div class="offline-card-sub">当前无法实时接收射频信号，仍可浏览「录制复现」、查看「循环监听」归档或下载管理 AI 降噪模型。</div>
+            <button id="btnOfflineReconnect" class="active" style="padding:5px 14px;font-size:12px;">🔄 检测并连接设备</button>
+          </div>
+        </div>
+        <div id="hoverTip" class="hover-tip"></div>
+      </div>
+    </div>
+
+    <!-- Clean Uncluttered Primary Controls Strip -->
+    <div id="controlsStrip" class="controls">
+      <div class="controls-left">
+        <div class="ctrl">
+          <button id="btnSqlToggle">静噪 关</button>
+          <input id="inpSql" class="free-num" type="number" min="-110" max="-15" step="1" value="-62" style="width:52px;padding:3px 6px;font-size:12px;" title="静噪门限 (dB)：支持直接输入、滚轮或↑/↓键调整 (Shift微调1 dB，调节时自动开启静噪)">
+          <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">dB</span>
+        </div>
+
+        <div class="ctrl">
+          <label>滤波带宽</label>
+          <input id="inpBw" class="free-num" type="text" list="bwPresets" value="220k" title="直接输入滤波带宽，悬停/聚焦后支持滚轮与↑/↓键调整">
+          <button id="btnAutoBw" style="padding:3px 7px;font-size:11px;" title="根据当前信号的实测占用带宽与邻频干扰自动测算最优滤波带宽">⚡自动</button>
+          <datalist id="bwPresets">
+            <option value="500"></option><option value="2.4k"></option><option value="2.7k"></option>
+            <option value="6k"></option><option value="10k"></option><option value="12.5k"></option>
+            <option value="25k"></option><option value="180k"></option><option value="220k"></option>
+          </datalist>
+        </div>
+      </div>
+
+      <div class="controls-right">
+        <span id="recBufBadge" class="pill" style="color:#ddd6fe;">🔄 预录 0.0 / 30s</span>
+        <button id="btnSavePreRec" class="prerec-btn" title="立刻把过去 N 秒预录保存为 (.wav + .sdrraw)，预录继续不停">💾 保存预录</button>
+        <button id="btnContRec" title="在已预录内容基础上立刻开始连续录制；暂停或停止后自动保存并切回预录 (快捷键 R)">🔴 接续连续录制</button>
+      </div>
+    </div>
+
+    <!-- Collapsible Bottom Drawer: Bands, Bookmarks, and Hardware/Pre-Record Settings -->
+    <div class="drawer-wrap" id="drawerWrap">
+      <div id="bandsPanel" class="drawer-panel"><div id="bandGroups" class="band-groups"></div></div>
+
+      <div id="bookmarksPanel" class="drawer-panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <span style="font-size:12px;font-weight:600;color:var(--accent);">我的收藏频率</span>
+          <button id="btnAddBmInner" style="padding:2px 9px;font-size:11px;">+ 收藏当前频率</button>
+        </div>
+        <div id="bookmarkList" class="bm-grid"></div>
+      </div>
+
+      <!-- Folded Recording & Pre-Record Settings Panel (applies to BOTH pre-record & continuous recording) -->
+      <div id="preRecPanel" class="drawer-panel" style="max-width:480px;">
+        <div class="hw-box">
+          <div class="hw-box-title">📼 录制与预录设置 (.wav + .sdrraw)</div>
+          <div class="hw-row">
+            <span>默认常驻滚动预录</span>
+            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:#ddd6fe;">
+              <input id="chkPreRec" type="checkbox" checked> 开启
+            </label>
+          </div>
+          <div class="hw-row">
+            <span>预录缓冲时长 (秒)</span>
+            <input id="inpPreSec" class="free-num" type="number" min="5" max="180" step="5" value="30" style="width:72px;padding:3px 6px;font-family:var(--mono);font-size:12px;text-align:right;">
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.06);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span style="font-size:12px;color:var(--text);">原始 IQ 录制范围 <span style="font-size:10px;color:var(--muted);">(预录/连续共用)</span></span>
+              <input id="inpRecIqBw" class="free-num" type="text" list="capBwPresets" value="2.4M" disabled style="width:78px;padding:3px 6px;font-size:12px;text-align:right;" title="选区窄带 IQ 录制宽度 (8k ~ 设备上限)：支持直接输入、滚轮或↑/↓键无极调整">
+              <datalist id="capBwPresets">
+                <option value="8k"></option><option value="10k"></option><option value="12k"></option>
+                <option value="16k"></option><option value="25k"></option><option value="48k"></option>
+                <option value="96k"></option><option value="240k"></option><option value="480k"></option>
+                <option value="1.2M"></option><option value="2.4M"></option>
+              </datalist>
+            </div>
+            <div class="seg-toggle" style="width:100%;">
+              <button id="btnRecModeFull" class="active" style="flex:1;justify-content:center;padding:4px 8px;font-size:11px;" title="以硬件中心频为基准，按设备采样率无损录制整屏原始 IQ (cu8)">全视宽 · 硬件中心</button>
+              <button id="btnRecModeNarrow" style="flex:1;justify-content:center;padding:4px 8px;font-size:11px;" title="以当前选区(VFO)中心为基准，按右侧无极带宽截取窄带 IQ (ci16)">选区窄带 · 跟随VFO</button>
+            </div>
+            <div id="recIqModeHint" style="font-size:10.5px;color:var(--muted);line-height:1.45;">
+              以硬件中心频为基准，原样无损录制整屏原始 IQ (cu8)，保留全部频点供事后回溯；单条录制全程锁定同一带宽。
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="drawerBar" class="drawer-bar">
+        <div class="drawer-triggers">
+          <button id="btnToggleBands">📡 常用频段 ▴</button>
+          <button id="btnToggleBms">⭐ 收藏夹 (<span id="bmCount">0</span>) ▴</button>
+          <button id="btnTogglePreRec">📼 录制设置 ▴</button>
+          <button id="btnAddBm" style="padding:3px 8px;font-size:11px;">+ 收藏当前</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== PAGE 2: FULL-SCREEN SMART CYCLIC MONITOR ==================== -->
+  <div id="page-sentinel" class="page">
+    <div class="sentinel-layout">
+      <!-- Left: Control & Smart Strategy Deck -->
+      <div class="panel-col">
+        <div class="section-title" style="flex-wrap:nowrap;">
+          <span style="white-space:nowrap;">🛡️ 后台循环监听控制台</span>
+        </div>
+        <div id="sentinelStatusPill" class="pill" style="display:block;width:100%;height:24px;line-height:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0;" title="待机中">待机中</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button id="btnSentinelToggle" class="active" style="flex:1;justify-content:center;padding:8px 12px;font-size:13px;">▶ 启动循环监听</button>
+          <button id="btnSentinelSkip" style="display:none">⏭ 跳过</button>
+          <button id="btnSentinelSkipIgnore" style="display:none" class="danger">🚫 标为噪音</button>
+        </div>
+
+        <div class="section-title" style="flex-wrap:nowrap;">
+          <span style="white-space:nowrap;">实时巡检频谱监视窗</span>
+          <span id="sentLiveFreq" style="font-family:var(--mono);font-size:11px;color:var(--amber);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums;">待机中</span>
+        </div>
+        <div class="mini-stage"><canvas id="sentMiniCanvas"></canvas></div>
+
+        <!-- Live Monitor Audio & Mode Controls (BW auto-synced to detection window; independent of Live Console) -->
+        <div class="ai-card" style="gap:6px;padding:7px 9px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <button id="btnSentAudioToggle" class="active" style="padding:2px 8px;font-size:11px;" title="锁定信号录制时实时通过网页播放监听声音（巡逻跳频或切到其他界面时自动静音）">🔊 监听出声</button>
+            <div style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);">
+              <span id="sentLiveBwBadge" class="pill" style="padding:1px 7px;font-family:var(--mono);font-size:10.5px;color:var(--muted);" title="监听出声的滤波带宽自动与当前信号检测窗口同步，与实时监听页面完全独立">滤波 随窗口</span>
+              <span id="sentActiveModeBadge" style="font-family:var(--mono);font-size:10.5px;color:var(--accent);">自动匹配</span>
+            </div>
+          </div>
+          <div id="sentModePills" style="display:flex;gap:3px;flex-wrap:wrap;">
+            <button data-smode="AUTO" class="active" style="padding:2px 6px;font-size:11px;font-family:var(--mono);" title="按频段自动匹配（航空/短波=AM，FM广播=WFM，对讲=NFM）">自动</button>
+            <button data-smode="AM" style="padding:2px 6px;font-size:11px;font-family:var(--mono);">AM</button>
+            <button data-smode="NFM" style="padding:2px 6px;font-size:11px;font-family:var(--mono);">NFM</button>
+            <button data-smode="WFM" style="padding:2px 6px;font-size:11px;font-family:var(--mono);">WFM</button>
+            <button data-smode="USB" style="padding:2px 6px;font-size:11px;font-family:var(--mono);">USB</button>
+            <button data-smode="LSB" style="padding:2px 6px;font-size:11px;font-family:var(--mono);">LSB</button>
+            <button data-smode="CW" style="padding:2px 6px;font-size:11px;font-family:var(--mono);">CW</button>
+          </div>
+        </div>
+
+        <!-- Automatic CFAR Threshold Readout (Single-line steady display) -->
+        <div class="ai-card" style="gap:3px;padding:7px 9px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:nowrap;">
+            <span style="font-size:11px;font-weight:700;color:var(--accent);white-space:nowrap;">📊 自动门限分析</span>
+            <span id="sentAutoSource" style="font-family:var(--mono);font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">实时分析</span>
+          </div>
+          <div id="sentAutoMetrics" style="font-family:var(--mono);font-size:11px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="按频段实时统计噪底与波动(MAD)，自动计算 SNR 门限与功率下限">
+            底噪 -- · 门限 +-- · 强 +-- dB
+          </div>
+        </div>
+
+        <!-- Collapsible Group 1: Watch Mode & Trigger Strategy -->
+        <details id="foldSentStrategy" class="sent-fold">
+          <summary>
+            <span class="fold-title"><span class="fold-arrow">▶</span>⚙️ 策略与监听方式</span>
+            <span id="foldMetaStrategy" class="fold-meta">巡逻 · 突发信号</span>
+          </summary>
+          <div class="fold-body">
+            <div class="field">
+              <label>循环监听方式</label>
+              <select id="sentMode">
+                <option value="patrol">多频段循环巡逻</option>
+                <option value="monitor_span">当前视宽守候 (不跳频)</option>
+                <option value="bookmarks">收藏频点轮询</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <label for="sentStrategy">监听触发策略</label>
+                <button id="btnResetBaseline" style="padding:1px 7px;font-size:10px;" title="清除已学习的环境常驻基线，重新多轮学习">🔄 重学基线 (<span id="sentBaseCount">0</span>)</button>
+              </div>
+              <select id="sentStrategy">
+                <option value="sudden">仅关注突发/新出现信号</option>
+                <option value="strong">只要信号强就记录</option>
+                <option value="all_active">灵敏全捕捉（所有活跃信号）</option>
+              </select>
+              <div id="sentStrategyHint" style="font-size:10px;color:var(--muted);line-height:1.45;margin-top:2px;"></div>
+            </div>
+          </div>
+        </details>
+
+        <!-- Collapsible Group 2: Recording & Cooldown Timing (IQ BW auto-synced to detection window) -->
+        <details id="foldSentParams" class="sent-fold">
+          <summary>
+            <span class="fold-title"><span class="fold-arrow">▶</span>🎚️ 录制与冷却参数</span>
+            <span id="foldMetaParams" class="fold-meta">延2.5s 限60s 冷45s</span>
+          </summary>
+          <div class="fold-body">
+            <div class="cfg-row">
+              <div class="field"><label title="信号减弱消失后继续等待的秒数，超时即结束本次录制">结束延后 (秒)</label><input id="sentHangover" type="number" value="2.5" step="0.5" min="0.5" max="30"></div>
+              <div class="field"><label title="单个频点单次连续录制的最长秒数">单次上限 (秒)</label><input id="sentMaxRec" type="number" value="60" min="5" max="600"></div>
+              <div class="field"><label title="同一频点录完后在冷却秒数内不再重复触发，避免被单个台反复占住；设为 0 表示无冷却">冷却时间 (秒)</label><input id="sentCooldown" type="number" value="45" min="0" max="600"></div>
+              <div class="field">
+                <label title="原始 IQ 录制带宽与解调试听带宽均自动与检测窗口宽度同步，自动兼顾巡逻频段、当前视宽与收藏频点">录制 / 试听带宽</label>
+                <div id="sentSyncBwReadout" class="pill" style="display:block;width:100%;text-align:center;font-family:var(--mono);font-size:11px;padding:4px 6px;color:var(--accent);" title="原始 IQ 录制带宽与解调试听带宽均随信号检测窗口宽度自动同步">随检测窗口同步</div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <!-- Collapsible Group 3: Patrol Bands Checklist & Custom Band Adder -->
+        <details id="foldSentBands" class="sent-fold">
+          <summary>
+            <span class="fold-title"><span class="fold-arrow">▶</span>📡 巡逻频段管理</span>
+            <span id="foldMetaBands" class="fold-meta">已开 0/7</span>
+          </summary>
+          <div class="fold-body">
+            <div id="sentBandChecks" style="display:flex;flex-direction:column;gap:5px;font-size:12px;"></div>
+
+            <div class="custom-band-form">
+              <div style="font-size:11px;font-weight:600;color:var(--accent);">+ 手动添加自定义巡逻频段</div>
+              <div class="row">
+                <input id="customBandStart" type="text" placeholder="起始如 144M 或 433.05">
+                <input id="customBandEnd" type="text" placeholder="结束如 146M 或 434.8">
+              </div>
+              <div class="row">
+                <input id="customBandLabel" type="text" placeholder="名称(可选)">
+                <div style="display:flex;gap:5px;">
+                  <input id="customBandStep" type="text" value="25k" title="扫描步进，如 12.5k / 25k / 100k" placeholder="步进 25k" style="width:68px;">
+                  <button id="btnAddCustomBand" class="active" style="flex:1;justify-content:center;padding:3px 6px;font-size:11px;">+ 添加</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <!-- Right: Sub-tabbed Captures Archive + Editable Noise Calibration List -->
+      <div class="panel-col">
+        <div class="section-title">
+          <div class="sub-tabs">
+            <button id="sentSubArchive" class="active">📦 原始 IQ 归档 (<span id="sentEvCount">0</span>)</button>
+            <button id="sentSubNoise">🔇 已标定噪音名单 (<span id="sentNoiseCount">0</span>)</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button id="btnRefreshEvents" style="padding:3px 8px;font-size:11px;">刷新</button>
+            <button id="btnClearEvents" class="danger" style="padding:3px 8px;font-size:11px;">清空归档</button>
+          </div>
+        </div>
+
+        <!-- View A: Raw IQ Captures -->
+        <div id="sentArchiveView" style="display:flex;flex-direction:column;gap:8px;flex:1;overflow-y:auto;"></div>
+
+        <!-- View B: Editable Calibrated Noise List -->
+        <div id="sentNoiseView" style="display:none;flex-direction:column;gap:8px;flex:1;overflow-y:auto;">
+          <div class="ai-card">
+            <div style="font-size:12px;font-weight:600;color:var(--accent);">手动添加噪音/忽略频点</div>
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+              <input id="newNoiseFreq" type="text" placeholder="频率如 125.5M" style="width:120px;padding:4px 7px;font-family:var(--mono);font-size:12px;">
+              <span style="color:var(--muted);font-size:11px;">容差 ±</span>
+              <input id="newNoiseTol" type="number" value="25" min="1" max="500" style="width:62px;padding:4px 6px;font-family:var(--mono);font-size:12px;">
+              <span style="color:var(--muted);font-size:11px;">kHz</span>
+              <input id="newNoiseReason" type="text" placeholder="备注（如 开关电源干扰）" style="flex:1;min-width:140px;padding:4px 7px;font-size:12px;">
+              <button id="btnAddNoise" class="active">+ 添加噪音</button>
+            </div>
+          </div>
+          <div style="font-size:11px;color:var(--muted);">
+            勾选框控制是否生效；可直接修改频率、容差(±kHz)或备注后点「保存」，或删除误标的真实信号。
+          </div>
+          <div id="noiseList" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== PAGE 3: FULL-SCREEN SESSION REPLAY STUDIO ==================== -->
+  <div id="page-replay" class="page">
+    <div class="replay-layout">
+      <!-- Left: Recording Library -->
+      <div class="panel-col">
+        <div class="section-title">
+          <span>📼 录制会话库 (.wav + .sdrraw)</span>
+          <div style="display:flex;gap:5px;">
+            <button id="btnRefreshSessions" style="padding:3px 7px;font-size:11px;">刷新</button>
+            <button id="btnClearSessions" class="danger" style="padding:3px 7px;font-size:11px;">清空</button>
+          </div>
+        </div>
+        <div id="sessionList" style="display:flex;flex-direction:column;gap:7px;flex:1;overflow-y:auto;"></div>
+      </div>
+
+      <!-- Right: Per-Frequency-Group Zoomable & Box-Selectable Replay Waterfall + Offline Demod -->
+      <div class="panel-col">
+        <div id="replayEmpty" style="margin:auto;text-align:center;color:var(--muted);line-height:1.9;">
+          <div style="font-size:15px;color:var(--text);font-weight:600;">选择左侧录制记录进行回放与离线解调</div>
+          <div>每个不同中心频率的分段均独立对齐纵轴展示，支持瀑布图无损缩放与鼠标框选时段/频率。</div>
+        </div>
+
+        <div id="replayDetail" style="display:none;flex-direction:column;gap:8px;flex:1;min-height:0;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong id="repTitle" style="font-family:var(--mono);font-size:14px;color:var(--amber);">--</strong>
+              <span id="repMetaTags" style="display:inline-flex;gap:6px;flex-wrap:wrap;"></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <a id="repDlWav" class="dl-link" href="#" download><svg class="dl-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v10"/><path d="M4 8.5 8 12.5l4-4"/></svg>.wav</a>
+              <a id="repDlRaw" class="dl-link" href="#" download><svg class="dl-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v10"/><path d="M4 8.5 8 12.5l4-4"/></svg>.sdrraw</a>
+              <button id="repBtnDelete" class="danger" style="padding:3px 8px;font-size:11px;">删除</button>
+            </div>
+          </div>
+
+          <!-- Original Recorded WAV Player + HUD (Volume unified in topbar; local mute toggle only) -->
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:7px 10px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;">
+            <span style="font-size:11px;color:var(--muted);">原录声音</span>
+            <audio id="repAudio" preload="metadata" style="display:none;"></audio>
+            <div class="rep-player">
+              <button id="btnRepPlay" title="播放 / 暂停原录声音">▶</button>
+              <input id="rngRepSeek" type="range" min="0" max="1000" step="1" value="0" title="拖动跳转播放进度">
+              <span id="repTimeTxt" class="rep-time">00:00 / 00:00</span>
+              <button id="btnRepMute" title="单独静音 / 取消静音原录声音（音量大小由顶部全局音量统一控制）"><svg class="vol-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor" stroke="none"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></button>
+            </div>
+            <span id="repHud" class="pill" style="color:var(--accent);">--</span>
+          </div>
+
+          <!-- Separate Coherent RF Frequency Group Quick-Focus Chips -->
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:11px;color:var(--muted);white-space:nowrap;">频段快捷聚焦:</span>
+            <div id="repGroupBar" class="rf-group-bar"></div>
+          </div>
+
+          <!-- Global 2D Time x Frequency Replay Waterfall (1x = Full Recording Time & Span; Unrecorded = Black) -->
+          <div class="replay-wf-stage">
+            <div class="stage-toolbar">
+              <div class="grp">
+                <span>缩放</span>
+                <input id="inpRepZoom" class="free-num" type="number" min="1" max="256" step="0.1" value="1.0" style="width:54px;padding:2px 5px;font-size:11px;" title="无损显微缩放倍率 (1× ~ 256×)：支持直接输入、滚轮或↑/↓键调整 (Shift微调0.1×，双击恢复1×)">
+                <span style="font-family:var(--mono);font-size:11px;color:var(--accent);">×</span>
+                <span class="tb-sep" style="margin:0 8px 0 16px;"></span>
+                <span>亮度</span>
+                <input id="inpRepDbMin" class="free-num" type="number" min="-115" max="-20" step="1" value="-98" style="width:46px;padding:2px 5px;font-size:11px;" title="复现瀑布图亮度下限 (dB)：支持直接输入、滚轮或↑/↓键调整 (Shift微调1 dB)">
+                <span>~</span>
+                <input id="inpRepDbMax" class="free-num" type="number" min="-105" max="0" step="1" value="-25" style="width:46px;padding:2px 5px;font-size:11px;" title="复现瀑布图亮度上限 (dB)：支持直接输入、滚轮或↑/↓键调整 (Shift微调1 dB)">
+                <span style="font-family:var(--mono);font-size:10px;color:var(--muted);">dB</span>
+                <button id="btnRepAutoRange" title="根据当前录制频谱自动适配亮度范围">自动</button>
+                <span class="tb-sep" style="margin:0 6px;"></span>
+                <button id="btnRepHelp" title="录制复现操作说明">?</button>
+              </div>
+              <div class="grp">
+                <span id="repWfHover" style="font-family:var(--mono);color:var(--text);">--</span>
+              </div>
+            </div>
+            <div id="repWfWrap" class="replay-wf-wrap">
+              <canvas id="repWfCanvas"></canvas>
+              <canvas id="repWfOverlay"></canvas>
+            </div>
+          </div>
+
+          <!-- Offline Demodulation Workbench (Direct Input + Wheel/Arrow on Time, Freq & BW + Unified AI Denoise) -->
+          <div class="redemod-bar">
+            <strong style="color:var(--accent);">离线解调选区</strong>
+            <label style="color:var(--muted);">时段(s)</label>
+            <input id="rdStart" class="free-num" type="text" value="0.0" style="width:58px;" title="起始秒数：支持直接输入、滚轮或↑/↓键调整 (Shift微调0.1s)">
+            <span>~</span>
+            <input id="rdEnd" class="free-num" type="text" value="10.0" style="width:58px;" title="结束秒数：支持直接输入、滚轮或↑/↓键调整 (Shift微调0.1s)">
+            <label style="color:var(--muted);">频率(MHz)</label>
+            <input id="rdFreq" class="free-num" type="text" value="100.0000" style="width:104px;" title="目标频率：支持直接输入、滚轮或↑/↓键调整 (Shift微调1kHz)">
+            <select id="rdMode">
+              <option value="WFM">WFM</option><option value="NFM">NFM</option><option value="AM">AM</option>
+              <option value="USB">USB</option><option value="LSB">LSB</option><option value="CW">CW</option>
+            </select>
+            <label style="color:var(--muted);">带宽</label>
+            <input id="rdBw" class="free-num" type="text" value="12.5k" style="width:72px;" title="滤波带宽：支持直接输入、滚轮或↑/↓键调整">
+            <button id="btnRunRedemod" class="active">▶ 离线解调播放</button>
+            <div id="rdAudioWrap" class="redemod-audio-row"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Band Scanner Modal -->
+<div id="scanModal" class="modal-bg">
+  <div class="modal" style="width:min(620px, 94vw);">
+    <div class="modal-head"><span>🔍 频段快速搜台</span><button id="btnCloseScan">关闭</button></div>
+    <div class="modal-body">
+      <div class="scan-form">
+        <div class="field">
+          <label for="scanStart">起始 (MHz)</label>
+          <input id="scanStart" class="free-num" type="number" step="0.1" min="0.5" max="1766" value="88.0" title="起始频率 (MHz)：支持直接输入、滚轮或↑/↓键调整 (Shift微调0.1M)">
+        </div>
+        <div class="field">
+          <label for="scanEnd">结束 (MHz)</label>
+          <input id="scanEnd" class="free-num" type="number" step="0.1" min="0.5" max="1766" value="108.0" title="结束频率 (MHz)：支持直接输入、滚轮或↑/↓键调整 (Shift微调0.1M)">
+        </div>
+        <div class="field">
+          <label for="scanStep">步进 (kHz)</label>
+          <input id="scanStep" class="free-num" type="number" value="100" title="扫描步进 (kHz)：支持直接输入、滚轮或↑/↓键调整 (Shift微调1k)">
+        </div>
+        <div class="field">
+          <label for="scanSnr">灵敏度 (dB)</label>
+          <input id="scanSnr" class="free-num" type="number" value="7" min="3" max="30" title="信噪比门限 (dB)：支持直接输入、滚轮或↑/↓键调整">
+        </div>
+        <button id="btnRunScan" class="active">开始扫描</button>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <div id="scanStatus" style="color:var(--muted);font-size:12px;">点击“开始扫描”列出活跃电台，点击立即收听。</div>
+        <div id="scanSortToggle" class="seg-toggle" style="display:none;" title="切换扫描结果排序方式">
+          <button data-sort="snr" class="active">按强度</button>
+          <button data-sort="freq">按频率</button>
+        </div>
+      </div>
+      <div id="scanResults" class="scan-list"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Global System Settings Modal (RF Hardware, Gain/PPM & Reset) -->
+<div id="sysSettingsModal" class="modal-bg">
+  <div class="modal" style="width:min(660px, 94vw);">
+    <div class="modal-head"><span>⚙️ 系统设置</span><button id="btnCloseSysSettings">关闭</button></div>
+    <div class="modal-body" style="gap:12px;">
+      <div class="hw-grid" style="grid-template-columns:repeat(auto-fit, minmax(260px, 1fr));">
+        <div class="hw-box">
+          <div class="hw-box-title">📡 硬件射频与频谱</div>
+          <div class="hw-row">
+            <span>设备采样率 (1×全视宽)</span>
+            <select id="selSpan" style="padding:3px 6px;font-family:var(--mono);font-size:12px;">
+              <option value="2400000" selected>2.40 MHz (设备上限)</option>
+              <option value="1920000">1.92 MHz</option>
+              <option value="960000">0.96 MHz</option>
+            </select>
+          </div>
+          <div class="hw-row">
+            <span>硬件 IF 带宽 (无极调整)</span>
+            <div style="display:flex;align-items:center;gap:5px;">
+              <label style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;color:#cbd5e1;">
+                <input id="chkIfAuto" type="checkbox" checked> 自动
+              </label>
+              <input id="inpIfBw" class="free-num" type="text" value="2.4M" disabled title="关闭自动后可自由输入或用滚轮/↑↓键无极调节硬件中频带宽 (100k ~ 8M)">
+            </div>
+          </div>
+          <div class="hw-row">
+            <span>FFT 分辨率点数</span>
+            <select id="selFft" style="padding:3px 6px;font-family:var(--mono);font-size:12px;">
+              <option value="512">512</option>
+              <option value="1024">1024</option>
+              <option value="2048">2048</option>
+              <option value="4096" selected>4096</option>
+              <option value="8192">8192</option>
+              <option value="16384">16384</option>
+              <option value="32768">32768</option>
+              <option value="65536">65536</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="hw-box">
+          <div class="hw-box-title">🎛️ RF 增益与校准</div>
+          <div class="hw-row">
+            <span>RF 射频增益</span>
+            <div style="display:flex;align-items:center;gap:5px;">
+              <span id="gainAgcBadge" class="pill">硬件 AGC</span>
+              <div id="gainManualWrap" style="display:none;align-items:center;gap:5px;">
+                <label style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;color:#cbd5e1;">
+                  <input id="chkGainAuto" type="checkbox" checked> 自动
+                </label>
+                <input id="inpGainDb" class="free-num" type="number" step="0.1" value="28.0" disabled style="width:62px;text-align:right;" title="关闭自动后可直接输入或用滚轮/↑↓键调节 RF 射频增益 (dB)">
+                <span style="font-family:var(--mono);font-size:11px;color:var(--muted);">dB</span>
+              </div>
+            </div>
+          </div>
+          <div class="hw-row">
+            <span>晶振频偏校准 (PPM)</span>
+            <input id="inpPpm" class="free-num" type="number" step="1" min="-150" max="150" value="0" style="width:72px;padding:3px 6px;font-family:var(--mono);font-size:12px;text-align:right;">
+          </div>
+          <div class="hw-row">
+            <span>调谐器频率范围</span>
+            <span id="hwRangeTxt" style="font-family:var(--mono);font-size:11px;color:#cbd5e1;">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="hw-box" style="flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+        <div style="display:flex;flex-direction:column;gap:2px;">
+          <div class="hw-box-title">♻️ 参数持久化与重置</div>
+          <div style="font-size:11px;color:var(--muted);">所有调谐、音频、硬件、预录与循环监听参数均自动保存，重启自动恢复。</div>
+        </div>
+        <button id="btnResetAllSettings" class="danger" style="padding:5px 12px;font-size:11px;">🔄 全部恢复默认</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Help Modal (Live) -->
+<div id="helpModal" class="modal-bg">
+  <div class="modal">
+    <div class="modal-head"><span>实时监听 · 快捷键与操作说明</span><button id="btnCloseHelp">关闭</button></div>
+    <div class="modal-body" style="line-height:1.75;color:#cbd5e1;">
+      <div>• <b>左键单击瀑布图</b>：快速将选区调谐到点击的频率；<b>滚轮</b>按当前解调模式默认步进微调。</div>
+      <div>• <b>右键（或左键）左右拖动瀑布图</b>：顺滑平移频谱背景，选区保持在网页中的相对位置不变。</div>
+      <div>• <b>Ctrl / Shift + 滚轮</b>：在实时瀑布图上以鼠标为中心无损缩放 (1× ~ 32×)。</div>
+      <div>• <b>P</b>：暂停 / 恢复（若正在连续录制会自动保存并切回预录制） · <b>R</b>：接续连续录制 / 停止</div>
+      <div>• <b>← / →</b>：按模式默认步进调频 · <b>1 ~ 6</b>：切换模式 · <b>F</b>：输入频率 · <b>空格</b>：静音</div>
+    </div>
+  </div>
+</div>
+
+<!-- Replay Help Modal -->
+<div id="repHelpModal" class="modal-bg">
+  <div class="modal">
+    <div class="modal-head"><span>录制复现 · 操作说明</span><button id="btnCloseRepHelp">关闭</button></div>
+    <div class="modal-body" style="line-height:1.75;color:#cbd5e1;">
+      <div>• <b>鼠标滚轮</b>：在瀑布图上以光标为中心无损缩放时间与频率 (1× ~ 64×)，双击缩放倍率恢复 1× 全局视图。</div>
+      <div>• <b>左键拖动框选</b>：同时框选目标时段、中心频率与<b>选区宽度（自动设为解调带宽）</b>；若框选超出未录制黑区会自动收敛至有效区域，禁止跨频段选区。</div>
+      <div>• <b>左键单击</b>：快速定位选频并跳转原录播放进度（保持当前解调带宽）。</div>
+      <div>• <b>右键拖动</b>：自由平移当前缩放视野。</div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script type="module" src="/js/main.js"></script>
+</body>
+</html>
