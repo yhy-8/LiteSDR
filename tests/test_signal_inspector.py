@@ -9,8 +9,13 @@ import numpy as np
 from dsp import MODES, Demodulator, compute_avg_psd_power
 from signal_inspector import (
     LiveSignalHealthTracker,
+    ProfileMatch,
+    SIGNAL_PROFILES,
+    SignalProfile,
     inspect_signal_physics,
     inspect_wideband_candidate,
+    register_signal_profile,
+    unregister_signal_profile,
 )
 
 
@@ -179,6 +184,20 @@ class SignalInspectorTest(unittest.TestCase):
         res = inspect_signal_physics(iq, sr, 438_500_000, mode="NFM")
         self.assertEqual(res["verdict"], "carrier")
 
+    def test_noisy_dead_carrier_not_misclassified_as_am_voice(self) -> None:
+        """A dead carrier in a high-noise-floor 240 kHz band (e.g. local oscillator spur at 104.45 MHz)
+        must never trigger false AM voice detection from wideband noise beating against the carrier.
+        """
+        sr = 240_000
+        n = int(sr * 0.8)
+        t = np.arange(n, dtype=np.float64) / sr
+        # Carrier at +2146 Hz with strong wideband noise (reproducing real FM-band noise floor)
+        iq = _add_awgn(0.08 * np.exp(1j * 2.0 * np.pi * 2_146.0 * t), 0.08, seed=709)
+        for user_mode in MODES:
+            with self.subTest(user_mode=user_mode):
+                res = inspect_signal_physics(iq, sr, 104_450_000, mode=user_mode, is_live=True)
+                self.assertEqual(res["verdict"], "carrier")
+
     def test_usb_1khz_periodic_emi_rejected_across_all_modes(self) -> None:
         iq = _synth_usb_1khz_sof_emi(240_000, 1.0)
         for user_mode in MODES:
@@ -249,6 +268,89 @@ class SignalInspectorTest(unittest.TestCase):
                 )
                 self.assertEqual(res["verdict"], "valid")
                 self.assertEqual(res["suggested_mode"], "WFM")
+
+    def test_wfm_with_usb_supply_ripple_not_false_periodic_emi(self) -> None:
+        """A clean constant-envelope WFM station with 3% 1 kHz USB supply ripple must NEVER
+        be falsely flagged as periodic clock EMI due to envelope unit-normalization.
+        """
+        sr = 240_000
+        iq = _synth_wfm_broadcast(sr=sr, dur=0.8)
+        t = np.arange(iq.size, dtype=np.float64) / sr
+        ripple = 1.0 + 0.03 * np.sign(np.sin(2.0 * np.pi * 1_000.0 * t))
+        iq_rippled = (iq * ripple).astype(np.complex64)
+        wb_spec = _psd_db(_synth_wfm_broadcast(2_400_000, 0.15), 4096)
+        res = inspect_signal_physics(
+            iq_rippled,
+            sr,
+            100_000_000,
+            mode="WFM",
+            wideband_spec_db=wb_spec,
+            wideband_center_hz=100_000_000,
+            wideband_sr_hz=2_400_000,
+        )
+        self.assertEqual(res["verdict"], "valid")
+        self.assertFalse(res["metrics"]["periodic_emi"])
+        self.assertIn("WFM", res["sub_label"])
+
+    def test_live_tracker_warmup_and_wfm_silence_pause_immunity(self) -> None:
+        """Option A warmup emits 'analyzing', then locks onto WFM and resists brief speech pauses."""
+        sr = 240_000
+        wb_sr = 2_400_000
+        tracker = LiveSignalHealthTracker(window_sec=1.6, spec_window_frames=8, warmup_sec=0.55)
+        wb_active = _psd_db(_synth_wfm_broadcast(wb_sr, 0.15), 4096)
+
+        # 1. During warmup (<0.55s): must show calm 'analyzing'
+        wfm_chunk = _synth_wfm_broadcast(sr=sr, dur=0.25)
+        tracker.push_baseband(wfm_chunk, sr, 100_000_000, "WFM")
+        r0 = tracker.evaluate(
+            wideband_spec_db=wb_active, center_hz=100_000_000, sample_rate_hz=wb_sr, tuned_hz=100_000_000, mode="WFM"
+        )
+        self.assertEqual(r0["verdict"], "analyzing")
+
+        # 2. Push more WFM chunks past warmup -> locks onto valid WFM broadcast
+        for _ in range(3):
+            tracker.push_baseband(_synth_wfm_broadcast(sr=sr, dur=0.32), sr, 100_000_000, "WFM")
+            r_lock = tracker.evaluate(
+                wideband_spec_db=wb_active, center_hz=100_000_000, sample_rate_hz=wb_sr, tuned_hz=100_000_000, mode="WFM"
+            )
+        self.assertEqual(r_lock["verdict"], "valid")
+        self.assertIn("WFM", r_lock["sub_label"])
+
+        # 3. Simulate a 0.64s announcer pause (unmodulated carrier + 19 kHz pilot, narrow instantaneous spectrum)
+        t_pause = np.arange(int(sr * 0.32), dtype=np.float64) / sr
+        pause_iq = _add_awgn(0.45 * np.exp(1j * 0.1 * np.sin(2.0 * np.pi * 19_000.0 * t_pause)), 0.015, seed=911)
+        wb_pause = _psd_db(
+            _add_awgn(0.45 * np.ones(int(wb_sr * 0.05), dtype=np.complex64), 0.015, seed=912), 4096
+        )
+        for _ in range(2):
+            tracker.push_baseband(pause_iq, sr, 100_000_000, "WFM")
+            r_pause = tracker.evaluate(
+                wideband_spec_db=wb_pause, center_hz=100_000_000, sample_rate_hz=wb_sr, tuned_hz=100_000_000, mode="WFM"
+            )
+            self.assertEqual(r_pause["verdict"], "valid")
+            self.assertIn("WFM", r_pause["sub_label"])
+
+    def test_pluggable_signal_profile_registry(self) -> None:
+        """Custom decoder profiles can be registered cleanly without touching core inspector logic."""
+        base_count = len(SIGNAL_PROFILES)
+        custom = SignalProfile(
+            profile_id="test_custom_beacon",
+            priority=5,
+            track_narrow_drift=False,
+            matcher=lambda f: ProfileMatch("custom_beacon", "测试信标", "NFM", 1.8, track_narrow_drift=False)
+            if f.snr_db >= 15.0
+            else None,
+        )
+        try:
+            register_signal_profile(custom)
+            self.assertEqual(len(SIGNAL_PROFILES), base_count + 1)
+            iq = _synth_nfm_voice(48_000, 0.8)
+            res = inspect_signal_physics(iq, 48_000, 438_500_000, mode="NFM")
+            self.assertEqual(res["verdict"], "valid")
+            self.assertEqual(res["sub_label"], "测试信标")
+        finally:
+            unregister_signal_profile("test_custom_beacon")
+            self.assertEqual(len(SIGNAL_PROFILES), base_count)
 
 
 if __name__ == "__main__":

@@ -103,7 +103,7 @@ export function formatSignalHealthBadge(h) {
   const label = h.label || "无信号";
   const sub = String(h.sub_label || "").trim().replace(/\s+/g, "");
   const conf = Number(h.confidence);
-  if (h.verdict === "noise_floor" || !Number.isFinite(conf)) {
+  if (h.verdict === "noise_floor" || h.verdict === "analyzing" || !Number.isFinite(conf)) {
     return { tone, text: label };
   }
   const pct = `${Math.round(conf)}%`;
@@ -121,7 +121,7 @@ export function buildSignalHealthTipHtml(h) {
     return `<div class="htip-head">物理体检初始化中...</div>`;
   }
   const sub = h.sub_label ? `（${escapeHtml(h.sub_label)}）` : "";
-  const confStr = (h.verdict === "noise_floor" || h.confidence === undefined)
+  const confStr = (h.verdict === "noise_floor" || h.verdict === "analyzing" || h.confidence === undefined)
     ? ""
     : ` · 可信度 ${Math.round(Number(h.confidence))}%`;
   const tone = escapeHtml(h.tone || "muted");

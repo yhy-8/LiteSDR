@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+import time
 
 import numpy as np
 from scipy.signal import butter, sosfilt
@@ -36,6 +38,7 @@ VERDICT_META: dict[str, dict[str, str]] = {
     "interference": {"label": "疑似干扰", "tone": "bad"},
     "uncertain": {"label": "信号偏弱", "tone": "warn"},
     "noise_floor": {"label": "无信号", "tone": "muted"},
+    "analyzing": {"label": "检测中...", "tone": "muted"},
 }
 
 _VALID_MODES = ("WFM", "NFM", "AM", "USB", "LSB", "CW")
@@ -526,6 +529,13 @@ def _check_periodic_impulse_emi(env: np.ndarray, sr_hz: float) -> dict[str, Any]
     if env.size < 512 or sr_hz < 4_000.0:
         return empty
 
+    # Guard against unit-normalization false positives on clean constant-envelope signals
+    # (e.g. WFM/NFM/FSK with 1-3% USB/mains supply ripple riding on the RTL-SDR ADC).
+    raw_mean = float(np.mean(env)) + 1e-12
+    raw_cv = float(np.std(env) / raw_mean)
+    if raw_cv < 0.22:
+        return empty
+
     # Downsample envelope gently to ~16–24 kHz for fast, crisp 25–8000 Hz spectral inspection
     dec = max(1, int(sr_hz // 20_000.0))
     n_d = env.size // dec
@@ -730,6 +740,11 @@ def _analyze_modulation_and_stability(
             "periodic_energy_ratio": 0.0,
             "fine_comb_order": 0,
             "fine_comb_spacing_hz": 0.0,
+            "sb_checked": False,
+            "sb_med_ex_db": 0.0,
+            "sb_p90_ex_db": 0.0,
+            "sb_max_ex_db": 0.0,
+            "narrow_env_cv": 0.0,
         }
 
     # Focus active-frame extraction around the target peak so wideband noise never corrupts frequency track
@@ -772,15 +787,53 @@ def _analyze_modulation_and_stability(
     # Periodic mechanical impulse / USB SOF / hum detector on envelope
     per_emi = _check_periodic_impulse_emi(env, sr_hz)
 
-    # Fine internal spectral comb check on high-res PSD of shifted active IQ
+    # Fine internal spectral comb + RF voice/data sideband excess check (400-3500 Hz vs 6-18 kHz floor)
+    # Distinguishes real AM/NFM/FSK sidebands from pure wideband thermal noise beating against a dead carrier.
     fine_comb = {"fine_comb_order": 0, "fine_comb_spacing_hz": 0.0}
+    sb_checked = False
+    sb_med_ex_db = 0.0
+    sb_p90_ex_db = 0.0
+    sb_max_ex_db = 0.0
     if active_iq.size >= 2048:
         fc_fft = max(1024, min(8192, 1 << int(math.floor(math.log2(active_iq.size)))))
-        if sr_hz / float(fc_fft) <= 260.0:
+        fc_bin_hz = sr_hz / float(fc_fft)
+        if fc_bin_hz <= 260.0:
             p_fc = compute_avg_psd_power(z, fc_fft, max_frames=16)
             db_fc = (10.0 * np.log10(p_fc + 1e-12)).astype(np.float32, copy=False)
-            fl_fc, sig_fc = _robust_local_floor(db_fc, fc_fft // 2, min(fc_fft // 2 - 2, max(32, int(35_000.0 / (sr_hz / fc_fft)))))
+            fl_fc, sig_fc = _robust_local_floor(db_fc, fc_fft // 2, min(fc_fft // 2 - 2, max(32, int(35_000.0 / fc_bin_hz))))
             fine_comb = _check_fine_spectral_comb(db_fc, sr_hz, fc_fft // 2, fl_fc, sig_fc)
+            if sr_hz >= 24_000 and bw_scale != "wide":
+                fc_abs = np.abs((np.arange(fc_fft, dtype=np.float64) - fc_fft / 2.0) * fc_bin_hz)
+                ref_m = (fc_abs >= 6_000.0) & (fc_abs <= min(sr_hz * 0.42, 18_000.0))
+                sb_lo = max(400.0, fc_bin_hz * 6.0)
+                sb_m = (fc_abs >= sb_lo) & (fc_abs <= 3_500.0)
+                if int(np.sum(ref_m)) >= 16 and int(np.sum(sb_m)) >= 8:
+                    ref_db = db_fc[ref_m]
+                    sb_db = db_fc[sb_m]
+                    ref_med = float(np.median(ref_db))
+                    ref_p90 = float(np.percentile(ref_db, 90))
+                    sb_med_ex_db = float(np.median(sb_db)) - ref_med
+                    sb_p90_ex_db = float(np.percentile(sb_db, 90)) - ref_p90
+                    sb_max_ex_db = float(np.max(sb_db)) - ref_med
+                    sb_checked = True
+
+    # Tight ±350 Hz carrier envelope CV (strips wideband thermal noise while preserving CW Morse on/off keying)
+    narrow_env_cv = env_cv
+    if bw_scale != "wide" and z.size >= 256 and sr_hz >= 2_000:
+        nb_dec = max(1, int(round(sr_hz / 4_000.0)))
+        n_nb = z.size // nb_dec
+        if n_nb >= 64:
+            z_ds = z[: n_nb * nb_dec].reshape(n_nb, nb_dec).mean(axis=1)
+            nb_sr = sr_hz / float(nb_dec)
+            nb_cut = min(0.45, 350.0 / (nb_sr * 0.5))
+            if nb_cut < 0.44:
+                sos_nb = butter(3, nb_cut, btype="low", output="sos")
+                z_carr = sosfilt(sos_nb, z_ds)
+                nb_trim = min(z_carr.size // 6, max(12, int(round(nb_sr * 0.025))))
+                if z_carr.size > nb_trim + 24:
+                    z_carr = z_carr[nb_trim:]
+                c_env = np.abs(z_carr).astype(np.float64)
+                narrow_env_cv = float(np.std(c_env) / (float(np.mean(c_env)) + 1e-12))
 
     # Audio-band AM modulation index (280 - 2800 Hz AC energy / DC carrier)
     am_mod_index = 0.0
@@ -894,6 +947,11 @@ def _analyze_modulation_and_stability(
         "drift_slope_hz_s": round(drift_slope_hz_s, 1),
         **per_emi,
         **fine_comb,
+        "sb_checked": sb_checked,
+        "sb_med_ex_db": round(sb_med_ex_db, 2),
+        "sb_p90_ex_db": round(sb_p90_ex_db, 2),
+        "sb_max_ex_db": round(sb_max_ex_db, 1),
+        "narrow_env_cv": round(narrow_env_cv, 3),
     }
 
 
@@ -935,165 +993,373 @@ def _check_bandplan_prior(
     }
 
 
-def _classify_intrinsic_signal_type(
+@dataclass(frozen=True)
+class SignalFeatures:
+    """Unified mode-independent RF physical feature vector shared across all signal profiles."""
+
+    cs: dict[str, Any]
+    comb: dict[str, Any]
+    mod: dict[str, Any]
+    bp: Optional[dict[str, Any]]
+    snr_db: float
+    obw_hz: float
+    bw_6db_hz: float
+    bw_scale: str
+    carrier_dominance: float
+    core_to_shoulder_db: float
+    shoulder_spur_count: int
+    has_iq: bool
+    env_cv: float
+    narrow_env_cv: float
+    am_mod_index: float
+    syllabic_ratio: float
+    inst_freq_mad_hz: float
+    fsk_bimodal: float
+    periodic_emi: bool
+    periodic_freq_hz: float
+    periodic_harmonics: int
+    periodic_corr: float
+    sb_checked: bool
+    sb_med_ex_db: float
+    sb_p90_ex_db: float
+    sb_max_ex_db: float
+    has_real_sidebands: bool
+
+
+@dataclass(frozen=True)
+class ProfileMatch:
+    """Classification verdict fragment produced by a SignalProfile matcher."""
+
+    kind: str
+    sub_label: str
+    suggested_mode: Optional[str]
+    score_delta: float
+    reason: Optional[dict[str, str]] = None
+    track_narrow_drift: bool = True
+
+
+@dataclass(frozen=True)
+class SignalProfile:
+    """Declarative, pluggable RF signal classification profile.
+
+    New demodulators/decoders (e.g. DMR, LoRa, FT8, BPSK, APT/LRPT) only need to register a
+    `SignalProfile` via `register_signal_profile()` to inherit unified feature extraction,
+    temporal accumulation, asymmetric lock hysteresis, and UI badges.
+    """
+
+    profile_id: str
+    priority: int
+    track_narrow_drift: bool
+    matcher: Callable[[SignalFeatures], Optional[ProfileMatch]]
+
+
+def _build_signal_features(
     cs: dict[str, Any],
+    comb: dict[str, Any],
     mod: dict[str, Any],
     bp: Optional[dict[str, Any]],
-) -> tuple[str, str, Optional[str], float, Optional[dict[str, str]]]:
-    """Auto-classify the intrinsic modulation type purely from physical measurements.
-
-    Returns `(kind, sub_label, suggested_mode, score_delta, reason_dict)` where `kind` is one of:
-      'periodic_emi' | 'dead_carrier' | 'wfm' | 'fsk' | 'am_voice' | 'nfm_voice' | 'ssb' | 'cw' | 'ask' | 'unknown'
-    """
-    snr = float(cs["snr_db"])
-    obw = float(cs["obw_hz"])
-    bw6 = float(cs["bw_6db_hz"])
-    bw_scale = str(cs["bw_scale"])
-    carr_dom = float(cs["carrier_dominance"])
+) -> SignalFeatures:
     has_iq = bool(mod.get("has_iq", False))
+    env_cv = float(mod.get("env_cv", 0.0)) if has_iq else 0.0
+    sb_checked = bool(mod.get("sb_checked", False)) if has_iq else False
+    sb_med_ex = float(mod.get("sb_med_ex_db", 0.0)) if has_iq else 0.0
+    sb_p90_ex = float(mod.get("sb_p90_ex_db", 0.0)) if has_iq else 0.0
+    sb_max_ex = float(mod.get("sb_max_ex_db", 0.0)) if has_iq else 0.0
+    has_real_sb = (
+        (not sb_checked)
+        or (sb_p90_ex >= 1.5)
+        or (sb_max_ex >= 7.5 and sb_med_ex >= 0.4)
+        or (sb_max_ex >= 11.0)
+    )
+    return SignalFeatures(
+        cs=cs,
+        comb=comb,
+        mod=mod,
+        bp=bp,
+        snr_db=float(cs["snr_db"]),
+        obw_hz=float(cs["obw_hz"]),
+        bw_6db_hz=float(cs["bw_6db_hz"]),
+        bw_scale=str(cs["bw_scale"]),
+        carrier_dominance=float(cs["carrier_dominance"]),
+        core_to_shoulder_db=float(cs["core_to_shoulder_db"]),
+        shoulder_spur_count=int(cs["shoulder_spur_count"]),
+        has_iq=has_iq,
+        env_cv=env_cv,
+        narrow_env_cv=float(mod.get("narrow_env_cv", env_cv)) if has_iq else 0.0,
+        am_mod_index=float(mod.get("am_mod_index", 0.0)) if has_iq else 0.0,
+        syllabic_ratio=float(mod.get("syllabic_ratio", 0.0)) if has_iq else 0.0,
+        inst_freq_mad_hz=float(mod.get("inst_freq_mad_hz", 0.0)) if has_iq else 0.0,
+        fsk_bimodal=float(mod.get("fsk_bimodal", 0.0)) if has_iq else 0.0,
+        periodic_emi=bool(mod.get("periodic_emi", False)) if has_iq else False,
+        periodic_freq_hz=float(mod.get("periodic_freq_hz", 0.0)) if has_iq else 0.0,
+        periodic_harmonics=int(mod.get("periodic_harmonics", 0)) if has_iq else 0,
+        periodic_corr=float(mod.get("periodic_corr", 0.0)) if has_iq else 0.0,
+        sb_checked=sb_checked,
+        sb_med_ex_db=sb_med_ex,
+        sb_p90_ex_db=sb_p90_ex,
+        sb_max_ex_db=sb_max_ex,
+        has_real_sidebands=has_real_sb,
+    )
 
-    if not has_iq:
-        # Spectrum-only fallback (e.g. Stage-1 wideband fast pre-screen)
-        if bw_scale == "wide" and obw >= 55_000:
-            return "wfm", "WFM 广播", "WFM", 0.5, None
-        return "unknown", "", None, 0.0, None
 
-    env_cv = float(mod["env_cv"])
-    am_mod = float(mod["am_mod_index"])
-    syll = float(mod["syllabic_ratio"])
-    if_mad = float(mod["inst_freq_mad_hz"])
-    fsk_bi = float(mod["fsk_bimodal"])
-    per_emi = bool(mod.get("periodic_emi", False))
-    per_f = float(mod.get("periodic_freq_hz", 0.0))
-    per_h = int(mod.get("periodic_harmonics", 0))
-    per_corr = float(mod.get("periodic_corr", 0.0))
+def _match_periodic_emi(f: SignalFeatures) -> Optional[ProfileMatch]:
+    if not (f.has_iq and f.periodic_emi):
+        return None
+    return ProfileMatch(
+        kind="periodic_emi",
+        sub_label="时钟/脉冲干扰",
+        suggested_mode=None,
+        score_delta=-2.9,
+        reason={
+            "sign": "-",
+            "text": f"检测到 {f.periodic_freq_hz:.0f} Hz 周期性机械脉冲谐波（{f.periodic_harmonics} 阶，周期相关度 {f.periodic_corr:.2f}，典型 USB/时钟总线辐射）",
+        },
+        track_narrow_drift=True,
+    )
 
-    # 1. Mechanical periodic impulse / USB SOF / hum EMI (highest priority!)
-    if per_emi:
-        return (
-            "periodic_emi",
-            "时钟/脉冲干扰",
-            None,
-            -2.9,
-            {
-                "sign": "-",
-                "text": f"检测到 {per_f:.0f} Hz 周期性机械脉冲谐波（{per_h} 阶，周期相关度 {per_corr:.2f}，典型 USB/时钟总线辐射）",
-            },
-        )
 
-    # 2. Unmodulated dead carrier / crystal spur
-    if snr >= 10.0 and obw < 4_000.0 and env_cv < 0.08 and am_mod < 0.04 and if_mad < 75.0:
-        return (
-            "dead_carrier",
-            "空载波/晶振",
-            None,
-            0.0,
-            {
+def _match_dead_carrier_or_narrow_cw(f: SignalFeatures) -> Optional[ProfileMatch]:
+    if not f.has_iq or f.snr_db < 10.0:
+        return None
+    if f.obw_hz < 4_000.0 and f.env_cv < 0.08 and f.am_mod_index < 0.04 and f.inst_freq_mad_hz < 75.0:
+        return ProfileMatch(
+            kind="dead_carrier",
+            sub_label="空载波/晶振",
+            suggested_mode=None,
+            score_delta=0.0,
+            reason={
                 "sign": "i",
-                "text": f"几乎无幅度/频率调制起伏（包络 CV {env_cv:.3f}，瞬频波动 ±{if_mad:.0f} Hz），疑似空载波或晶振杂散",
+                "text": f"几乎无幅度/频率调制起伏（包络 CV {f.env_cv:.3f}，瞬频波动 ±{f.inst_freq_mad_hz:.0f} Hz），疑似空载波或晶振杂散",
             },
+            track_narrow_drift=True,
         )
+    if f.sb_checked and f.obw_hz <= 1_800.0 and f.carrier_dominance >= 0.85 and not f.has_real_sidebands:
+        if f.narrow_env_cv >= 0.22:
+            return ProfileMatch(
+                kind="cw",
+                sub_label="CW 电报",
+                suggested_mode="CW",
+                score_delta=1.25,
+                reason={"sign": "+", "text": f"识别为窄带 CW 通断电报（带宽 {f.obw_hz:.0f} Hz，窄带包络 CV {f.narrow_env_cv:.2f}）"},
+                track_narrow_drift=True,
+            )
+        return ProfileMatch(
+            kind="dead_carrier",
+            sub_label="空载波/晶振",
+            suggested_mode=None,
+            score_delta=0.0,
+            reason={
+                "sign": "i",
+                "text": f"单频窄带载波且 ±3.5 kHz 内无有效调制边带（边带抬升 {f.sb_p90_ex_db:+.1f} dB，窄带包络 CV {f.narrow_env_cv:.3f}），疑似空载波或晶振杂散",
+            },
+            track_narrow_drift=True,
+        )
+    return None
 
-    # 3. Wideband FM Broadcast (wide OBW + constant envelope + large continuous deviation)
-    if obw >= 50_000.0 and env_cv < 0.32 and if_mad >= 3_000.0:
-        return (
-            "wfm",
-            "WFM 广播",
-            "WFM",
-            1.45,
-            {
+
+def _match_wfm_broadcast(f: SignalFeatures) -> Optional[ProfileMatch]:
+    if not f.has_iq:
+        if f.bw_scale == "wide" and f.obw_hz >= 55_000.0:
+            return ProfileMatch("wfm", "WFM 广播", "WFM", 0.5, None, track_narrow_drift=False)
+        return None
+    if f.obw_hz >= 50_000.0 and f.env_cv < 0.32 and f.inst_freq_mad_hz >= 3_000.0:
+        return ProfileMatch(
+            kind="wfm",
+            sub_label="WFM 广播",
+            suggested_mode="WFM",
+            score_delta=1.45,
+            reason={
                 "sign": "+",
-                "text": f"识别为宽带调频广播（实测带宽 {obw / 1000.0:.0f} kHz，恒包络 CV {env_cv:.2f}，频偏 ±{if_mad / 1000.0:.1f} kHz）",
+                "text": f"识别为宽带调频广播（实测带宽 {f.obw_hz / 1000.0:.0f} kHz，恒包络 CV {f.env_cv:.2f}，频偏 ±{f.inst_freq_mad_hz / 1000.0:.1f} kHz）",
             },
+            track_narrow_drift=False,
         )
+    return None
 
-    # 4. Discrete FSK Digital (constant envelope + bimodal/multimodal frequency histogram)
-    if bw_scale != "wide" and env_cv < 0.30 and am_mod < 0.08 and fsk_bi >= 0.50 and if_mad >= 320.0:
-        return (
-            "fsk",
-            "FSK 数字",
-            "NFM",
-            1.35,
-            {
+
+def _match_fsk_digital(f: SignalFeatures) -> Optional[ProfileMatch]:
+    if (
+        f.has_iq
+        and f.bw_scale != "wide"
+        and f.env_cv < 0.30
+        and f.am_mod_index < 0.08
+        and f.fsk_bimodal >= 0.50
+        and f.inst_freq_mad_hz >= 320.0
+    ):
+        return ProfileMatch(
+            kind="fsk",
+            sub_label="FSK 数字",
+            suggested_mode="NFM",
+            score_delta=1.35,
+            reason={
                 "sign": "+",
-                "text": f"识别为 FSK 数字调制（恒包络 CV {env_cv:.2f}，瞬频离散度 {fsk_bi:.2f}，频偏 ±{if_mad:.0f} Hz）",
+                "text": f"识别为 FSK 数字调制（恒包络 CV {f.env_cv:.2f}，瞬频离散度 {f.fsk_bimodal:.2f}，频偏 ±{f.inst_freq_mad_hz:.0f} Hz）",
             },
+            track_narrow_drift=False,
         )
+    return None
 
-    # 5. Narrowband FM Voice / Analog FM (truly constant envelope: low CV & low AM depth + continuous FM deviation)
-    if obw <= 32_000.0 and env_cv < 0.22 and am_mod < 0.075 and if_mad >= 220.0:
-        return (
-            "nfm_voice",
-            "NFM 语音",
-            "NFM",
-            1.40,
-            {
+
+def _match_nfm_voice(f: SignalFeatures) -> Optional[ProfileMatch]:
+    if f.has_iq and f.obw_hz <= 32_000.0 and f.env_cv < 0.22 and f.am_mod_index < 0.075 and f.inst_freq_mad_hz >= 220.0:
+        return ProfileMatch(
+            kind="nfm_voice",
+            sub_label="NFM 语音",
+            suggested_mode="NFM",
+            score_delta=1.40,
+            reason={
                 "sign": "+",
-                "text": f"识别为窄带调频信号（恒包络 CV {env_cv:.2f}，瞬频偏移 ±{if_mad:.0f} Hz，带宽 {obw / 1000.0:.1f} kHz）",
+                "text": f"识别为窄带调频信号（恒包络 CV {f.env_cv:.2f}，瞬频偏移 ±{f.inst_freq_mad_hz:.0f} Hz，带宽 {f.obw_hz / 1000.0:.1f} kHz）",
             },
+            track_narrow_drift=True,
         )
+    return None
 
-    # 6. CW Keyed Morse (ultra-narrow single tone with slow on-off keying, minimal 300-2800Hz voice energy)
-    if obw <= 2_000.0 and env_cv >= 0.18 and am_mod < 0.075 and if_mad < 160.0:
-        return (
-            "cw",
-            "CW 电报",
-            "CW",
-            1.25,
-            {"sign": "+", "text": f"识别为窄带 CW 通断电报（带宽 {obw:.0f} Hz，包络 CV {env_cv:.2f}）"},
+
+def _match_cw_morse(f: SignalFeatures) -> Optional[ProfileMatch]:
+    if f.has_iq and f.obw_hz <= 2_000.0 and f.env_cv >= 0.18 and f.am_mod_index < 0.075 and f.inst_freq_mad_hz < 160.0:
+        return ProfileMatch(
+            kind="cw",
+            sub_label="CW 电报",
+            suggested_mode="CW",
+            score_delta=1.25,
+            reason={"sign": "+", "text": f"识别为窄带 CW 通断电报（带宽 {f.obw_hz:.0f} Hz，包络 CV {f.env_cv:.2f}）"},
+            track_narrow_drift=True,
         )
+    return None
 
-    # 7. AM Voice / Broadcast (sharp central carrier + speech-range envelope modulation)
-    has_am_carrier = (bw6 <= 3_500.0 and carr_dom >= 0.28) or (obw <= 12_000.0 and if_mad < 950.0)
-    if obw <= 16_000.0 and has_am_carrier and 0.10 <= env_cv <= 0.72 and (am_mod >= 0.055 or syll >= 0.14):
-        return (
-            "am_voice",
-            "AM 语音",
-            "AM",
-            1.45,
-            {
+
+def _match_am_voice(f: SignalFeatures) -> Optional[ProfileMatch]:
+    if not f.has_iq:
+        return None
+    has_am_carrier = (f.bw_6db_hz <= 3_500.0 and f.carrier_dominance >= 0.28) or (
+        f.obw_hz <= 12_000.0 and f.inst_freq_mad_hz < 950.0
+    )
+    if (
+        f.obw_hz <= 16_000.0
+        and has_am_carrier
+        and (f.has_real_sidebands or f.obw_hz >= 1_800.0)
+        and 0.10 <= f.env_cv <= 0.72
+        and (f.am_mod_index >= 0.055 or f.syllabic_ratio >= 0.14)
+    ):
+        return ProfileMatch(
+            kind="am_voice",
+            sub_label="AM 语音",
+            suggested_mode="AM",
+            score_delta=1.45,
+            reason={
                 "sign": "+",
-                "text": f"识别为 AM 调幅语音（载波集中，包络 CV {env_cv:.2f}，语音频带调制深度 {int(round(am_mod * 100))}%）",
+                "text": f"识别为 AM 调幅语音（载波集中，包络 CV {f.env_cv:.2f}，语音频带调制深度 {int(round(f.am_mod_index * 100))}%）",
             },
+            track_narrow_drift=True,
         )
+    return None
 
-    # 8. SSB Voice (narrow, suppressed carrier, speech modulation)
-    if 1_200.0 <= obw <= 5_500.0 and carr_dom < 0.45 and 0.24 <= env_cv <= 0.78 and (am_mod >= 0.07 or syll >= 0.15):
-        bp_m = str((bp or {}).get("mode") or "").upper()
+
+def _match_ssb_voice(f: SignalFeatures) -> Optional[ProfileMatch]:
+    if (
+        f.has_iq
+        and 1_200.0 <= f.obw_hz <= 5_500.0
+        and f.carrier_dominance < 0.45
+        and 0.24 <= f.env_cv <= 0.78
+        and (f.am_mod_index >= 0.07 or f.syllabic_ratio >= 0.15)
+    ):
+        bp_m = str((f.bp or {}).get("mode") or "").upper()
         sugg_ssb = "LSB" if "LSB" in bp_m else "USB"
-        return (
-            "ssb",
-            "SSB 语音",
-            sugg_ssb,
-            1.25,
-            {"sign": "+", "text": f"识别为单边带 SSB 语音（带宽 {obw / 1000.0:.1f} kHz，包络 CV {env_cv:.2f}）"},
+        return ProfileMatch(
+            kind="ssb",
+            sub_label="SSB 语音",
+            suggested_mode=sugg_ssb,
+            score_delta=1.25,
+            reason={"sign": "+", "text": f"识别为单边带 SSB 语音（带宽 {f.obw_hz / 1000.0:.1f} kHz，包络 CV {f.env_cv:.2f}）"},
+            track_narrow_drift=True,
         )
+    return None
 
-    # 9. Non-periodic ASK / OOK digital bursts (only when shoulder is NOT messy and NOT wide WFM)
-    if obw <= 35_000.0 and env_cv >= 0.55 and am_mod >= 0.12 and int(cs["shoulder_spur_count"]) <= 1 and float(cs["core_to_shoulder_db"]) >= 12.0:
-        return (
-            "ask",
-            "ASK 数字",
-            "AM",
-            1.05,
-            {"sign": "+", "text": f"识别为非周期通断脉冲/数字突发（包络 CV {env_cv:.2f}，肩部洁净）"},
-        )
 
-    # 10. Ambiguous / weak modulation
-    if snr >= 13.0 and env_cv < 0.11 and if_mad < 110.0 and obw < 5_000.0:
-        return (
-            "weak_carrier",
-            "",
-            None,
-            0.0,
-            {"sign": "i", "text": f"调制活跃度偏低（包络 CV {env_cv:.2f}，瞬频 ±{if_mad:.0f} Hz）"},
+def _match_ask_digital(f: SignalFeatures) -> Optional[ProfileMatch]:
+    if (
+        f.has_iq
+        and f.obw_hz <= 35_000.0
+        and f.env_cv >= 0.55
+        and f.am_mod_index >= 0.12
+        and f.shoulder_spur_count <= 1
+        and f.core_to_shoulder_db >= 12.0
+    ):
+        return ProfileMatch(
+            kind="ask",
+            sub_label="ASK 数字",
+            suggested_mode="AM",
+            score_delta=1.05,
+            reason={"sign": "+", "text": f"识别为非周期通断脉冲/数字突发（包络 CV {f.env_cv:.2f}，肩部洁净）"},
+            track_narrow_drift=True,
         )
-    return (
-        "unknown",
-        "",
-        None,
-        0.0,
-        {"sign": "i", "text": f"调制形态不典型（实测带宽 {obw / 1000.0:.1f} kHz，包络 CV {env_cv:.2f}，瞬频 ±{if_mad:.0f} Hz）"},
+    return None
+
+
+def _match_weak_carrier(f: SignalFeatures) -> Optional[ProfileMatch]:
+    if f.has_iq and f.snr_db >= 13.0 and f.env_cv < 0.11 and f.inst_freq_mad_hz < 110.0 and f.obw_hz < 5_000.0:
+        return ProfileMatch(
+            kind="weak_carrier",
+            sub_label="",
+            suggested_mode=None,
+            score_delta=0.0,
+            reason={"sign": "i", "text": f"调制活跃度偏低（包络 CV {f.env_cv:.2f}，瞬频 ±{f.inst_freq_mad_hz:.0f} Hz）"},
+            track_narrow_drift=True,
+        )
+    return None
+
+
+SIGNAL_PROFILES: list[SignalProfile] = [
+    SignalProfile("periodic_emi", priority=10, track_narrow_drift=True, matcher=_match_periodic_emi),
+    SignalProfile("dead_carrier", priority=20, track_narrow_drift=True, matcher=_match_dead_carrier_or_narrow_cw),
+    SignalProfile("wfm_broadcast", priority=30, track_narrow_drift=False, matcher=_match_wfm_broadcast),
+    SignalProfile("fsk_digital", priority=40, track_narrow_drift=False, matcher=_match_fsk_digital),
+    SignalProfile("nfm_voice", priority=50, track_narrow_drift=True, matcher=_match_nfm_voice),
+    SignalProfile("cw_morse", priority=60, track_narrow_drift=True, matcher=_match_cw_morse),
+    SignalProfile("am_voice", priority=70, track_narrow_drift=True, matcher=_match_am_voice),
+    SignalProfile("ssb_voice", priority=80, track_narrow_drift=True, matcher=_match_ssb_voice),
+    SignalProfile("ask_digital", priority=90, track_narrow_drift=True, matcher=_match_ask_digital),
+    SignalProfile("weak_carrier", priority=100, track_narrow_drift=True, matcher=_match_weak_carrier),
+]
+
+
+def register_signal_profile(profile: SignalProfile) -> None:
+    """Register (or replace by profile_id) a declarative signal profile in priority order."""
+    SIGNAL_PROFILES[:] = [p for p in SIGNAL_PROFILES if p.profile_id != profile.profile_id]
+    SIGNAL_PROFILES.append(profile)
+    SIGNAL_PROFILES.sort(key=lambda p: p.priority)
+
+
+def unregister_signal_profile(profile_id: str) -> None:
+    """Remove a registered signal profile by profile_id."""
+    SIGNAL_PROFILES[:] = [p for p in SIGNAL_PROFILES if p.profile_id != profile_id]
+
+
+def _classify_intrinsic_signal_type(
+    cs: dict[str, Any],
+    comb: dict[str, Any],
+    mod: dict[str, Any],
+    bp: Optional[dict[str, Any]],
+) -> ProfileMatch:
+    """Evaluate all registered SignalProfiles in priority order on unified SignalFeatures."""
+    feat = _build_signal_features(cs, comb, mod, bp)
+    for prof in SIGNAL_PROFILES:
+        matched = prof.matcher(feat)
+        if matched is not None:
+            return matched
+    if not feat.has_iq:
+        return ProfileMatch("unknown", "", None, 0.0, None, track_narrow_drift=(feat.bw_scale != "wide"))
+    return ProfileMatch(
+        kind="unknown",
+        sub_label="",
+        suggested_mode=None,
+        score_delta=0.0,
+        reason={
+            "sign": "i",
+            "text": f"调制形态不典型（实测带宽 {feat.obw_hz / 1000.0:.1f} kHz，包络 CV {feat.env_cv:.2f}，瞬频 ±{feat.inst_freq_mad_hz:.0f} Hz）",
+        },
+        track_narrow_drift=(feat.bw_scale != "wide"),
     )
 
 
@@ -1202,11 +1468,15 @@ def _synthesize_verdict(
         reasons.append({"sign": "-", "text": f"频谱裙边异常发散（-20 dB 宽度达 {cs['bw_20db_hz'] / 1000.0:.1f} kHz）"})
 
     # ------------------------------------------------------------------
-    # Feature 3 & 4: Intrinsic Signal Classification + Periodic & Fine Comb EMI
+    # Feature 3 & 4: Declarative Signal Profile Match + Periodic & Fine Comb EMI
     # ------------------------------------------------------------------
-    kind, sub_label, suggested_mode, mod_delta, mod_reason = _classify_intrinsic_signal_type(cs, mod, bp)
-    if mod_reason is not None:
-        reasons.append(mod_reason)
+    prof_match = _classify_intrinsic_signal_type(cs, comb, mod, bp)
+    kind = prof_match.kind
+    sub_label = prof_match.sub_label
+    suggested_mode = prof_match.suggested_mode
+    mod_delta = prof_match.score_delta
+    if prof_match.reason is not None:
+        reasons.append(prof_match.reason)
 
     interf_sub = ""
     if kind == "periodic_emi":
@@ -1219,9 +1489,13 @@ def _synthesize_verdict(
     elif mod_delta > 0:
         valid_score += mod_delta
 
-    # Fine internal spectral comb (e.g. 1 kHz USB SOF teeth inside messy/pulsed signal core;
-    # requires shoulder spurs or high impulsive env_cv so clean voice harmonics inside ±3 kHz are never penalized)
-    fine_comb_bad = fine_comb_order >= 5 and (spurs >= 2 or float(mod.get("env_cv", 0.0)) >= 0.75 or bool(mod.get("periodic_emi")))
+    # Fine internal spectral comb (narrowband only: e.g. 1 kHz USB SOF teeth inside messy/pulsed core;
+    # wideband FM broadcasts have legitimate internal stereo/pilot/audio lobes and are excluded)
+    fine_comb_bad = (
+        bw_scale != "wide"
+        and fine_comb_order >= 5
+        and (spurs >= 2 or float(mod.get("env_cv", 0.0)) >= 0.75 or bool(mod.get("periodic_emi")))
+    )
     if fine_comb_bad:
         interf_score += 2.1
         if not interf_sub:
@@ -1250,10 +1524,10 @@ def _synthesize_verdict(
         valid_score += 0.25
 
     # ------------------------------------------------------------------
-    # Feature 5: Frequency Stability & Drift Morphology
+    # Feature 5: Frequency Stability & Drift Morphology (profile-aware)
     # ------------------------------------------------------------------
-    if has_iq and mod.get("active_sec", 0.0) >= 0.45:
-        if jitter_hz > 780.0 and lin_r2 < 0.65 and bw_scale != "wide" and fsk_bi < 0.45:
+    if has_iq and mod.get("active_sec", 0.0) >= 0.45 and prof_match.track_narrow_drift and bw_scale != "wide":
+        if jitter_hz > 780.0 and lin_r2 < 0.65 and fsk_bi < 0.45:
             interf_score += 1.65
             if not interf_sub:
                 interf_sub = "漂移杂散"
@@ -1543,26 +1817,52 @@ def inspect_signal_physics(
 
 
 class LiveSignalHealthTracker:
-    """Sliding-window (0.72s) stateful tracker with hysteresis for Live Manual Console."""
+    """Universal temporal accumulator & asymmetric lock state machine for Live Manual Console.
 
-    def __init__(self, window_sec: float = 0.72) -> None:
+    Signal-type-agnostic design:
+    1. Warmup (`~0.55s`): emits calm `analyzing` ("检测中...") until enough IQ samples are buffered.
+    2. Rolling 2.5s wideband spectrum P85 envelope (`spec_window_frames=8`) + 1.6s IQ buffer:
+       rejects single-frame transient spikes while preserving full occupied bandwidth across
+       speech/music/CW pauses (no scale collapse into false dead-carrier/drift/comb).
+    3. Asymmetric `(verdict, sub_label)` lock hysteresis with NO single-frame bypass backdoor:
+       fast initial lock out of `analyzing`/`noise_floor`, rock-solid resistance to brief fades/pauses.
+    """
+
+    def __init__(
+        self,
+        window_sec: float = 1.6,
+        spec_window_frames: int = 8,
+        warmup_sec: float = 0.55,
+    ) -> None:
         self.window_sec = float(window_sec)
+        self.spec_window_frames = max(3, int(spec_window_frames))
+        self.warmup_sec = float(warmup_sec)
         self._bb_chunks: deque[np.ndarray] = deque()
         self._bb_samples: int = 0
         self._bb_rate_hz: float = 48_000.0
+        self._spec_hist: deque[np.ndarray] = deque(maxlen=self.spec_window_frames)
+        self._spec_meta: tuple[int, int, int] = (0, 0, 0)  # (center_hz, sr_hz, fft_n)
         self._peak_hist: deque[float] = deque(maxlen=12)
         self._last_tuned_hz: int = 0
-        self._stable_verdict: str = "noise_floor"
+        self._reset_mono: float = time.monotonic()
+        self._eval_count: int = 0
+        self._stable_key: tuple[str, str] = ("analyzing", "")
         self._stable_conf: float = 70.0
-        self._pending_verdict: Optional[str] = None
+        self._pending_key: Optional[tuple[str, str]] = None
         self._pending_streak: int = 0
         self._latest_result: Optional[dict[str, Any]] = None
 
     def reset(self) -> None:
         self._bb_chunks.clear()
         self._bb_samples = 0
+        self._spec_hist.clear()
+        self._spec_meta = (0, 0, 0)
         self._peak_hist.clear()
-        self._pending_verdict = None
+        self._reset_mono = time.monotonic()
+        self._eval_count = 0
+        self._stable_key = ("analyzing", "")
+        self._stable_conf = 70.0
+        self._pending_key = None
         self._pending_streak = 0
         self._latest_result = None
 
@@ -1581,6 +1881,37 @@ class LiveSignalHealthTracker:
             dropped = self._bb_chunks.popleft()
             self._bb_samples -= int(dropped.size)
 
+    def _accumulate_wideband_spec(self, spec_db: np.ndarray, center_hz: int, sample_rate_hz: int) -> np.ndarray:
+        meta = (int(center_hz), int(sample_rate_hz), int(spec_db.size))
+        if meta != self._spec_meta:
+            self._spec_hist.clear()
+            self._spec_meta = meta
+        self._spec_hist.append(spec_db.astype(np.float32, copy=True))
+        n_frames = len(self._spec_hist)
+        if n_frames == 1:
+            return self._spec_hist[0]
+        if n_frames == 2:
+            return np.maximum(self._spec_hist[0], self._spec_hist[1])
+        # P85 across the rolling 2.5s window: ignores 1-frame outlier glitches while keeping
+        # full active occupied bandwidth stable across brief speech/music/CW silence pauses.
+        stack = np.stack(list(self._spec_hist), axis=0)
+        return np.percentile(stack, 85, axis=0).astype(np.float32, copy=False)
+
+    @staticmethod
+    def _analyzing_result(mode: str, custom_bandplan: Any, tuned_hz: int) -> dict[str, Any]:
+        bp = lookup_bandplan(tuned_hz, custom_bandplan)
+        return {
+            "verdict": "analyzing",
+            "label": VERDICT_META["analyzing"]["label"],
+            "sub_label": "",
+            "suggested_mode": None,
+            "tone": VERDICT_META["analyzing"]["tone"],
+            "confidence": 0,
+            "mode": str(mode or "AUTO"),
+            "reasons": [{"sign": "i", "text": "正在采集射频特征样本，稍候锁定信号类型..."}],
+            "metrics": {"band_label": bp.get("label") if bp else None},
+        }
+
     def evaluate(
         self,
         *,
@@ -1595,8 +1926,16 @@ class LiveSignalHealthTracker:
             self.reset()
             self._last_tuned_hz = int(tuned_hz)
 
+        accum_spec = self._accumulate_wideband_spec(wideband_spec_db, center_hz, sample_rate_hz)
         iq_buf = np.concatenate(list(self._bb_chunks)) if self._bb_chunks else None
-        dur_sec = (iq_buf.size / self._bb_rate_hz) if (iq_buf is not None and self._bb_rate_hz > 0) else 0.2
+        dur_sec = (iq_buf.size / self._bb_rate_hz) if (iq_buf is not None and self._bb_rate_hz > 0) else 0.0
+
+        # Option A warmup: hold calm "检测中..." until enough baseband samples are collected (~0.55s)
+        if self.warmup_sec > 0.0 and dur_sec < self.warmup_sec:
+            if iq_buf is not None or (time.monotonic() - self._reset_mono) < self.warmup_sec:
+                res = self._analyzing_result(mode, custom_bandplan, tuned_hz)
+                self._latest_result = res
+                return res
 
         raw = inspect_signal_physics(
             iq_buf,
@@ -1604,61 +1943,76 @@ class LiveSignalHealthTracker:
             float(tuned_hz),
             mode=mode,
             vfo_offset_hz=float(tuned_hz - center_hz),
-            wideband_spec_db=wideband_spec_db,
+            wideband_spec_db=accum_spec,
             wideband_center_hz=float(center_hz),
             wideband_sr_hz=float(sample_rate_hz),
             peak_freq_history=list(self._peak_hist) if len(self._peak_hist) >= 4 else None,
-            sample_duration_sec=dur_sec,
+            sample_duration_sec=max(0.2, dur_sec),
             is_live=True,
             custom_bandplan=custom_bandplan,
         )
 
-        if raw["metrics"]["snr_db"] >= 6.0 and iq_buf is not None and iq_buf.size >= 512:
-            n_last = min(iq_buf.size, max(512, int(self._bb_rate_hz * 0.12)))
-            seg = iq_buf[-n_last:]
-            fft_n = max(256, min(1024, 1 << int(math.floor(math.log2(seg.size)))))
-            p = compute_avg_psd_power(seg, fft_n, max_frames=2)
-            pk_off = (int(np.argmax(p)) - fft_n / 2.0) * (self._bb_rate_hz / float(fft_n))
-            self._peak_hist.append(pk_off)
-        elif raw["verdict"] == "noise_floor":
+        # Track narrowband center-frequency stability via power-weighted centroid (never on wideband FM!)
+        if raw["metrics"]["bw_scale"] == "wide" or raw["verdict"] == "noise_floor":
             self._peak_hist.clear()
-
-        v_new = raw["verdict"]
-        c_new = float(raw["confidence"])
-
-        if self._latest_result is None:
-            self._stable_verdict = v_new
-            self._stable_conf = c_new
-            self._pending_verdict = None
-            self._pending_streak = 0
-        elif v_new == self._stable_verdict:
-            self._pending_verdict = None
-            self._pending_streak = 0
-            self._stable_conf = 0.65 * self._stable_conf + 0.35 * c_new
-        else:
-            instant = (
-                (v_new == "noise_floor" and raw["metrics"]["snr_db"] < 4.0)
-                or (self._stable_verdict == "noise_floor" and raw["metrics"]["snr_db"] >= 10.0)
-                or (c_new >= 84.0)
-            )
-            if instant:
-                self._stable_verdict = v_new
-                self._stable_conf = c_new
-                self._pending_verdict = None
-                self._pending_streak = 0
+        elif raw["metrics"]["snr_db"] >= 6.0 and iq_buf is not None and iq_buf.size >= 512:
+            n_last = min(iq_buf.size, max(512, int(self._bb_rate_hz * 0.16)))
+            seg = iq_buf[-n_last:]
+            fft_n = max(256, min(2048, 1 << int(math.floor(math.log2(seg.size)))))
+            p = compute_avg_psd_power(seg, fft_n, max_frames=3)
+            p_db = 10.0 * np.log10(p + 1e-12)
+            pk_i = int(np.argmax(p_db))
+            pk_v = float(p_db[pk_i])
+            bin_hz = self._bb_rate_hz / float(fft_n)
+            f_arr = (np.arange(fft_n, dtype=np.float64) - fft_n / 2.0) * bin_hz
+            c_m = (p_db >= pk_v - 6.0) & (np.abs(f_arr - f_arr[pk_i]) <= 4_500.0)
+            if int(np.sum(c_m)) >= 1:
+                w = p[c_m].astype(np.float64)
+                pk_off = float(np.sum(f_arr[c_m] * w) / (float(np.sum(w)) + 1e-18))
             else:
-                if self._pending_verdict == v_new:
-                    self._pending_streak += 1
-                else:
-                    self._pending_verdict = v_new
-                    self._pending_streak = 1
-                if self._pending_streak >= 2:
-                    self._stable_verdict = v_new
-                    self._stable_conf = c_new
-                    self._pending_verdict = None
-                    self._pending_streak = 0
+                pk_off = float(f_arr[pk_i])
+            self._peak_hist.append(pk_off)
 
-        if v_new != self._stable_verdict and self._latest_result is not None:
+        self._eval_count += 1
+        v_new = raw["verdict"]
+        sub_new = str(raw.get("sub_label") or "")
+        new_key = (v_new, sub_new)
+        c_new = float(raw["confidence"])
+        v_cur, _sub_cur = self._stable_key
+
+        if self._latest_result is None or v_cur == "analyzing":
+            # Immediate lock on first post-warmup evaluation
+            self._stable_key = new_key
+            self._stable_conf = c_new
+            self._pending_key = None
+            self._pending_streak = 0
+        elif new_key == self._stable_key:
+            self._pending_key = None
+            self._pending_streak = 0
+            self._stable_conf = 0.72 * self._stable_conf + 0.28 * c_new
+        else:
+            # Asymmetric hysteresis on (verdict, sub_label) with NO single-frame bypass!
+            if v_cur == "noise_floor" and v_new != "noise_floor":
+                req_streak = 1 if raw["metrics"]["snr_db"] >= 12.0 else 2
+            elif v_new == "noise_floor":
+                req_streak = 2 if raw["metrics"]["snr_db"] < 3.5 else 3
+            else:
+                # Settling phase (first ~1.6s): 3 consistent frames; settled lock: 5 consistent frames (~1.6s)
+                req_streak = 3 if self._eval_count <= 5 else 5
+
+            if self._pending_key == new_key:
+                self._pending_streak += 1
+            else:
+                self._pending_key = new_key
+                self._pending_streak = 1
+
+            if self._pending_streak >= req_streak:
+                self._stable_key = new_key
+                self._stable_conf = c_new
+                self._pending_key = None
+                self._pending_streak = 0
+
+        if new_key != self._stable_key and self._latest_result is not None:
             out = dict(self._latest_result)
             out["confidence"] = int(round(self._stable_conf))
             out["metrics"] = raw["metrics"]

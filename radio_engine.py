@@ -165,7 +165,7 @@ class RadioEngine:
 
         # Low-rate (~3 Hz) physical signal health telemetry worker (zero impact on 45ms RX/FFT loop)
         self._health_lock = threading.Lock()
-        self._health_tracker = LiveSignalHealthTracker(window_sec=0.72)
+        self._health_tracker = LiveSignalHealthTracker(window_sec=1.6, spec_window_frames=8, warmup_sec=0.55)
         self._latest_health: Optional[dict[str, Any]] = None
         self._health_worker: Optional[threading.Thread] = None
 
