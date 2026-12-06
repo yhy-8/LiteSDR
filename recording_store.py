@@ -112,74 +112,8 @@ class RecordingStore(SQLiteStoreBase):
         )
 
     def _init_db(self) -> None:
-        migrated = False
-        rename_previews: list[tuple[str, str]] = []
-        with self._lock:
-            with self._conn() as c:
-                self._create_tables_locked(c)
-                cols = {r["name"]: r["type"].upper() for r in c.execute("PRAGMA table_info(sessions)").fetchall()}
-                if "preview_json" not in cols:
-                    c.execute("ALTER TABLE sessions ADD COLUMN preview_json TEXT NOT NULL DEFAULT '{}'")
-                if cols.get("id", "TEXT") != "TEXT":
-                    rows = c.execute("SELECT * FROM sessions ORDER BY id ASC").fetchall()
-                    c.execute("ALTER TABLE sessions RENAME TO _sessions_legacy")
-                    self._create_tables_locked(c)
-                    used_stems: set[str] = set()
-                    for r in rows:
-                        old_id = r["id"]
-                        stem = _session_stem(r["raw_file"])
-                        base_stem = stem
-                        suffix_idx = 2
-                        while stem in used_stems:
-                            stem = f"{base_stem}_{suffix_idx}"
-                            suffix_idx += 1
-                        used_stems.add(stem)
-                        c.execute(
-                            """
-                            INSERT INTO sessions (
-                                id, created_at, ended_at, trigger_type, iq_mode, iq_format,
-                                duration_sec, pre_record_sec, segment_count, primary_freq_hz,
-                                primary_mode, freqs_summary, wav_file, raw_file,
-                                wav_bytes, raw_bytes, segments_json, preview_json
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                stem,
-                                r["created_at"],
-                                r["ended_at"],
-                                r["trigger_type"],
-                                r["iq_mode"],
-                                r["iq_format"],
-                                float(r["duration_sec"]),
-                                float(r["pre_record_sec"]),
-                                int(r["segment_count"]),
-                                int(r["primary_freq_hz"]),
-                                r["primary_mode"],
-                                r["freqs_summary"],
-                                r["wav_file"],
-                                r["raw_file"],
-                                int(r["wav_bytes"]),
-                                int(r["raw_bytes"]),
-                                r["segments_json"],
-                                r["preview_json"] if "preview_json" in r.keys() else "{}",
-                            ),
-                        )
-                        old_prev = os.path.join(self.previews_dir, f"replay_{old_id}.wav")
-                        new_prev = os.path.join(self.previews_dir, f"{stem}.wav")
-                        if os.path.isfile(old_prev) and not os.path.exists(new_prev):
-                            rename_previews.append((old_prev, new_prev))
-                    c.execute("DROP TABLE _sessions_legacy")
-                    migrated = True
-
-                self._cleanup_sqlite_sequence_locked(c)
-
-            for old_p, new_p in rename_previews:
-                try:
-                    os.replace(old_p, new_p)
-                except OSError:
-                    pass
-            if migrated:
-                self._vacuum_locked()
+        with self._lock, self._conn() as c:
+            self._create_tables_locked(c)
 
     def preview_filename(self, sid: str) -> str:
         safe = os.path.basename(str(sid).strip())
@@ -259,9 +193,6 @@ class RecordingStore(SQLiteStoreBase):
                 count += 1
                 prev = key
         return count
-
-    # Backwards-compatible internal alias
-    _count_rf_bands = count_rf_bands
 
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
@@ -345,19 +276,11 @@ class RecordingStore(SQLiteStoreBase):
 
     def _remove_previews_locked(self, sid: str) -> None:
         key = os.path.basename(str(sid).strip())
-        self._remove_files_by_stem(
-            self.previews_dir,
-            key,
-            {f"{key}.wav", f"replay_{key}.wav"},
-            (f"{key}_", f"replay_{key}_", f"redemod_{key}_"),
-        )
+        self._remove_files_by_stem(self.previews_dir, key, {f"{key}.wav"}, (f"{key}_",))
 
     def remove_previews(self, sid: str) -> None:
         with self._lock:
             self._remove_previews_locked(sid)
-
-    # Backwards-compatible internal alias
-    _remove_previews_for_session = remove_previews
 
     def sync_with_disk(self, vacuum_if_changed: bool = True) -> int:
         """Prune stale session rows whose .wav or .sdrraw backing file was deleted on disk, plus orphan previews."""
@@ -382,10 +305,6 @@ class RecordingStore(SQLiteStoreBase):
             valid_preview_names = {self.preview_filename(vid) for vid in valid_ids}
             self._prune_orphan_wavs_locked(self.previews_dir, valid_preview_names)
         return len(stale_ids)
-
-    def prune_orphan_previews(self) -> int:
-        """Backwards-compatible alias for sync_with_disk()."""
-        return self.sync_with_disk(vacuum_if_changed=True)
 
     def delete_session(self, sid: str) -> None:
         key = str(sid)

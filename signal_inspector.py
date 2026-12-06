@@ -154,10 +154,35 @@ def _analyze_core_shoulder_agnostic(
 
     peak_off_hz = (peak_bin - n / 2.0) * bin_hz
 
+    # Twin-tone (2FSK/GFSK) centering: if a comparable secondary lobe (>= peak_db - 6 dB) exists
+    # within 1.0..8.5 kHz of the peak, center on the power-weighted centroid so both mark/space
+    # tones stay inside the core instead of one tone spilling into the shoulder as an asymmetric spur.
+    twin_span_hz = 0.0
+    if (peak_db - init_fl) >= 10.0 and sr_hz >= 24_000:
+        tw_half = max(3, int(round(min(max_obs_hz * 0.5, 8_500.0) / bin_hz)))
+        t_lo, t_hi = max(0, peak_bin - tw_half), min(n, peak_bin + tw_half + 1)
+        seg_tw = spec_db[t_lo:t_hi]
+        strong_rel = np.flatnonzero(seg_tw >= (peak_db - 6.0))
+        if strong_rel.size >= 2:
+            strong_bins = t_lo + strong_rel
+            span_hz = float((strong_bins[-1] - strong_bins[0]) * bin_hz)
+            mid_lo, mid_hi = int(strong_bins[0]) + 1, int(strong_bins[-1])
+            has_valley = mid_hi > mid_lo and float(np.min(spec_db[mid_lo:mid_hi])) <= (peak_db - 4.5)
+            # Only recenter for bimodal twin-tone FSK (two separated lobes with a clear valley in between)
+            if has_valley and 1_200.0 <= span_hz <= 10_000.0 and (strong_rel.size / float(max(1, seg_tw.size))) < 0.35:
+                w_lin = np.power(10.0, (seg_tw[strong_rel] - peak_db) / 10.0)
+                c_bin_tw = int(round(float(np.sum(strong_bins * w_lin) / (float(np.sum(w_lin)) + 1e-18))))
+                peak_bin = max(0, min(n - 1, c_bin_tw))
+                peak_off_hz = (peak_bin - n / 2.0) * bin_hz
+                twin_span_hz = span_hz
+
     # Measure intrinsic occupied bandwidth directly from PSD (independent of user's demod mode!)
     bw6, obw_hz, bw20 = _measure_intrinsic_bandwidth(
         spec_db, peak_bin, init_fl, init_sig, bin_hz, max_scan_hz=min(max_obs_hz * 0.85, 165_000.0)
     )
+    if twin_span_hz > 0.0:
+        obw_hz = max(obw_hz, twin_span_hz + 1_500.0)
+        bw6 = max(bw6, twin_span_hz + 1_000.0)
 
     # Choose natural core/shoulder geometry from the signal's OWN measured OBW!
     if obw_hz >= 45_000.0:
@@ -195,6 +220,9 @@ def _analyze_core_shoulder_agnostic(
     bw6, obw_hz, bw20 = _measure_intrinsic_bandwidth(
         spec_db, peak_bin, floor_db, sigma_db, bin_hz, max_scan_hz=min(max_obs_hz * 0.85, 165_000.0)
     )
+    if twin_span_hz > 0.0:
+        obw_hz = max(obw_hz, twin_span_hz + 1_500.0)
+        bw6 = max(bw6, twin_span_hz + 1_000.0)
 
     snr_db = max(0.0, peak_db - floor_db)
     z_score = snr_db / max(0.8, sigma_db)
@@ -244,8 +272,9 @@ def _analyze_core_shoulder_agnostic(
         core_to_shoulder_db = snr_db
         core_to_shoulder_max_db = snr_db
 
-    # Shoulder abnormal spur count
-    spur_thr = floor_db + max(6.0, 3.2 * sigma_db)
+    # Shoulder abnormal spur count: must rise significantly above BOTH local noise floor
+    # AND -24 dBc relative to main peak (prevents harmless -35 dBc FM/FSK skirt ripples at +50 dB SNR).
+    spur_thr = max(floor_db + max(6.0, 3.2 * sigma_db), peak_db - 24.0)
     min_spur_sep_hz = 750.0 if bw_scale != "wide" else 18_000.0
     min_spur_sep_bins = max(2, int(round(min_spur_sep_hz / bin_hz)))
 
@@ -316,6 +345,73 @@ def _analyze_core_shoulder_agnostic(
     }
 
 
+def _extract_distinct_peaks(
+    seg: np.ndarray,
+    thr: float,
+    to_coord,
+    min_sep_hz: float,
+    limit: int,
+) -> list[float]:
+    """Find strongest local maxima in `seg` above `thr`, enforcing `min_sep_hz` separation."""
+    mid = seg[1:-1]
+    rel_idxs = np.flatnonzero((mid >= thr) & (mid >= seg[:-2]) & (mid >= seg[2:])) + 1
+    if rel_idxs.size == 0:
+        return []
+    raw = sorted(
+        [(float(to_coord(ri)), float(seg[ri])) for ri in rel_idxs.tolist()],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    kept: list[float] = []
+    for coord, _val in raw[:limit]:
+        if all(abs(coord - prev) >= min_sep_hz for prev in kept):
+            kept.append(coord)
+    return kept
+
+
+def _find_comb_order(
+    peaks: np.ndarray,
+    anchors: list[float],
+    min_df: float,
+    max_df: float,
+    tol_hz: float,
+    max_k: int,
+    *,
+    allow_sparse_symmetric: bool = False,
+    skip_df_fn=None,
+) -> tuple[int, float]:
+    """Search for equal-spaced harmonic comb teeth around `anchors` within `[min_df, max_df]`."""
+    best_order = 0
+    best_df = 0.0
+    for f0 in anchors:
+        rel_d = np.abs(peaks - f0)
+        for df in rel_d[(rel_d >= min_df) & (rel_d <= max_df)].tolist():
+            if skip_df_fn is not None and skip_df_fn(df):
+                continue
+            pos = 0
+            for k in range(1, max_k + 1):
+                if np.any(np.abs(peaks - (f0 + k * df)) <= tol_hz):
+                    pos += 1
+                else:
+                    break
+            neg = 0
+            for k in range(1, max_k + 1):
+                if np.any(np.abs(peaks - (f0 - k * df)) <= tol_hz):
+                    neg += 1
+                else:
+                    break
+            order = pos + neg
+            if allow_sparse_symmetric and pos >= 1 and neg >= 1:
+                sparse = sum(
+                    1 for k in (-4, -3, -2, -1, 1, 2, 3, 4) if np.any(np.abs(peaks - (f0 + k * df)) <= tol_hz)
+                )
+                order = max(order, sparse)
+            if order > best_order:
+                best_order = order
+                best_df = float(df)
+    return int(best_order), float(best_df)
+
+
 def _check_fine_spectral_comb(
     spec_db: np.ndarray,
     sr_hz: float,
@@ -323,7 +419,7 @@ def _check_fine_spectral_comb(
     floor_db: float,
     sigma_db: float,
 ) -> dict[str, Any]:
-    """Detect fine internal equal-spaced comb teeth (e.g. 1 kHz USB SOF sidebands) within ±25 kHz."""
+    """Detect fine internal equal-spaced comb teeth (e.g. 1 kHz USB SOF sidebands) within +-25 kHz."""
     n = int(spec_db.size)
     bin_hz = float(sr_hz) / float(max(1, n))
     if n < 512 or bin_hz > 260.0:
@@ -337,51 +433,22 @@ def _check_fine_spectral_comb(
         return {"fine_comb_order": 0, "fine_comb_spacing_hz": 0.0}
 
     thr = floor_db + max(9.0, 4.5 * sigma_db)
-    mid = seg[1:-1]
-    pk_mask = (mid >= thr) & (mid >= seg[:-2]) & (mid >= seg[2:])
-    rel_idxs = np.flatnonzero(pk_mask) + 1
-    if rel_idxs.size < 5:
-        return {"fine_comb_order": 0, "fine_comb_spacing_hz": 0.0}
-
-    # Keep strongest distinct peaks separated by >= 280 Hz
-    raw = sorted(
-        [(float((lo + ri - peak_bin) * bin_hz), float(seg[ri])) for ri in rel_idxs.tolist()],
-        key=lambda x: x[1],
-        reverse=True,
+    peaks_off = _extract_distinct_peaks(
+        seg, thr, lambda ri: (lo + ri - peak_bin) * bin_hz, min_sep_hz=280.0, limit=45
     )
-    peaks_off: list[float] = []
-    for off, _v in raw[:45]:
-        if all(abs(off - ko) >= 280.0 for ko in peaks_off):
-            peaks_off.append(off)
     if len(peaks_off) < 5:
         return {"fine_comb_order": 0, "fine_comb_spacing_hz": 0.0}
 
     arr = np.array(peaks_off, dtype=np.float64)
-    tol = max(bin_hz * 1.8, 65.0)
-    best_order = 0
-    best_df = 0.0
-    for f0 in arr[:4].tolist():
-        rel_d = np.abs(arr - f0)
-        cands = rel_d[(rel_d >= 400.0) & (rel_d <= 5_000.0)]
-        for df in cands.tolist():
-            pos = 0
-            for k in range(1, 9):
-                if np.any(np.abs(arr - (f0 + k * df)) <= tol):
-                    pos += 1
-                else:
-                    break
-            neg = 0
-            for k in range(1, 9):
-                if np.any(np.abs(arr - (f0 - k * df)) <= tol):
-                    neg += 1
-                else:
-                    break
-            order = pos + neg
-            if order > best_order:
-                best_order = order
-                best_df = float(df)
-
-    return {"fine_comb_order": int(best_order), "fine_comb_spacing_hz": round(best_df, 1)}
+    best_order, best_df = _find_comb_order(
+        arr,
+        arr[:4].tolist(),
+        min_df=400.0,
+        max_df=5_000.0,
+        tol_hz=max(bin_hz * 1.8, 65.0),
+        max_k=8,
+    )
+    return {"fine_comb_order": best_order, "fine_comb_spacing_hz": round(best_df, 1)}
 
 
 def _check_wideband_comb(
@@ -391,12 +458,12 @@ def _check_wideband_comb(
     target_freq_hz: float,
     is_wideband_fm_broadcast: bool = False,
 ) -> dict[str, Any]:
-    """Wideband equal-spacing comb/harmonic scan (catches 15–260 kHz SMPS & clock interference)."""
+    """Wideband equal-spacing comb/harmonic scan (catches 15-260 kHz SMPS & clock interference)."""
     n = int(spec_db.size)
     if n < 256 or sr_hz < 180_000:
         return {"comb_order": 0, "comb_spacing_hz": 0.0, "checked": False}
 
-    # Only skip 100/200 kHz raster multiples inside FM broadcast band when the signal itself is WFM-like;
+    # Skip 100/200 kHz raster multiples inside FM broadcast band when the signal itself is WFM-like;
     # for wide WFM stations, ignore spacings < 180 kHz so internal 19/38/57 kHz stereo/Bessel lobes are never flagged.
     skip_fm_raster = (87_000_000 <= target_freq_hz <= 108_000_000) and is_wideband_fm_broadcast
     min_comb_df = 180_000.0 if is_wideband_fm_broadcast else 15_000.0
@@ -404,74 +471,39 @@ def _check_wideband_comb(
     margin = int(n * 0.08)
     inner = spec_db[margin : n - margin]
     st = analyze_spectrum_thresholds(inner)
-    fl = float(st["floor_db"])
-    sig = float(st["sigma_db"])
+    thr = float(st["floor_db"]) + max(8.5, 4.4 * float(st["sigma_db"]))
     bin_hz = float(sr_hz) / float(n)
 
-    thr = fl + max(8.5, 4.4 * sig)
-    mid = inner[1:-1]
-    pk_mask = (mid >= thr) & (mid >= inner[:-2]) & (mid >= inner[2:])
-    rel_idxs = np.flatnonzero(pk_mask) + 1
-    if rel_idxs.size < 4:
-        return {"comb_order": 0, "comb_spacing_hz": 0.0, "checked": True}
-
-    raw_pks: list[tuple[float, float]] = []
-    for ri in rel_idxs.tolist():
-        bi = margin + ri
-        f = center_hz + (bi - n / 2.0) * bin_hz
-        raw_pks.append((f, float(inner[ri])))
-    raw_pks.sort(key=lambda x: x[1], reverse=True)
-    peaks_hz: list[float] = []
-    for f, _v in raw_pks[:64]:
-        if all(abs(f - kf) >= 6_000.0 for kf in peaks_hz):
-            peaks_hz.append(f)
-
+    peaks_hz = _extract_distinct_peaks(
+        inner,
+        thr,
+        lambda ri: center_hz + (margin + ri - n / 2.0) * bin_hz,
+        min_sep_hz=6_000.0,
+        limit=64,
+    )
     if len(peaks_hz) < 4:
         return {"comb_order": 0, "comb_spacing_hz": 0.0, "checked": True}
 
     peaks_arr = np.array(peaks_hz, dtype=np.float64)
-    diffs_t = np.abs(peaks_arr - target_freq_hz)
-    anchor_idxs = np.flatnonzero(diffs_t <= 12_000.0)
+    anchor_idxs = np.flatnonzero(np.abs(peaks_arr - target_freq_hz) <= 12_000.0)
     if anchor_idxs.size == 0:
         return {"comb_order": 0, "comb_spacing_hz": 0.0, "checked": True}
 
-    tol_hz = max(bin_hz * 2.0, 1_250.0)
-    best_order = 0
-    best_spacing = 0.0
-
-    for a_idx in anchor_idxs.tolist()[:4]:
-        f0 = float(peaks_arr[a_idx])
-        rel_d = np.abs(peaks_arr - f0)
-        cand_spacings = rel_d[(rel_d >= min_comb_df) & (rel_d <= 260_000.0)]
-        for df in cand_spacings.tolist():
-            if skip_fm_raster and abs(df - round(df / 100_000.0) * 100_000.0) < 4_000.0:
-                continue
-            pos_hits = 0
-            neg_hits = 0
-            for k in range(1, 6):
-                if np.any(np.abs(peaks_arr - (f0 + k * df)) <= tol_hz):
-                    pos_hits += 1
-                else:
-                    break
-            for k in range(1, 6):
-                if np.any(np.abs(peaks_arr - (f0 - k * df)) <= tol_hz):
-                    neg_hits += 1
-                else:
-                    break
-            order = pos_hits + neg_hits
-            if pos_hits >= 1 and neg_hits >= 1:
-                sparse_hits = sum(
-                    1 for k in (-4, -3, -2, -1, 1, 2, 3, 4) if np.any(np.abs(peaks_arr - (f0 + k * df)) <= tol_hz)
-                )
-                eff_order = max(order, sparse_hits)
-            else:
-                eff_order = order
-            if eff_order > best_order:
-                best_order = eff_order
-                best_spacing = float(df)
-
+    skip_fn = (
+        (lambda df: abs(df - round(df / 100_000.0) * 100_000.0) < 4_000.0) if skip_fm_raster else None
+    )
+    best_order, best_spacing = _find_comb_order(
+        peaks_arr,
+        [float(peaks_arr[i]) for i in anchor_idxs.tolist()[:4]],
+        min_df=min_comb_df,
+        max_df=260_000.0,
+        tol_hz=max(bin_hz * 2.0, 1_250.0),
+        max_k=5,
+        allow_sparse_symmetric=True,
+        skip_df_fn=skip_fn,
+    )
     return {
-        "comb_order": int(best_order),
+        "comb_order": best_order,
         "comb_spacing_hz": round(best_spacing, 0),
         "checked": True,
     }

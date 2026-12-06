@@ -31,10 +31,12 @@ from band_scanner import (
     extract_rf_telemetry,
     extract_spectrum_peaks,
 )
+from bandplan import infer_channel_profile, infer_default_mode
 from bookmarks import format_frequency
 from dsp import build_complex_decimator_chain, clamp_mode_bandwidth, compute_avg_psd_power, freq_shift_iq
 from gpu_ai import render_demod_preview_wav
 from recording_store import complex_to_ci16_bytes
+from sentinel_baseline import DEFAULT_BASELINE_TOL_HZ, DEFAULT_BUCKET_HZ, SentinelBaselineTracker
 from sentinel_store import EventStore, build_patrol_band, load_sigmf_iq, normalize_patrol_bands
 from settings_store import DEFAULT_PATROL_BANDS, SettingsStore, get_default_settings
 from signal_inspector import inspect_signal_physics, inspect_wideband_candidate
@@ -58,8 +60,8 @@ VALID_NOISE_FILTER_MODES = tuple(NOISE_FILTER_LABELS.keys())
 VALID_MONITOR_MODES = ("AUTO", "WFM", "NFM", "AM", "USB", "LSB", "CW")
 
 # Sentinel DSP & trigger constants
-_BUCKET_HZ = 25_000
-_BASELINE_TOL_HZ = 30_000
+_BUCKET_HZ = DEFAULT_BUCKET_HZ
+_BASELINE_TOL_HZ = DEFAULT_BASELINE_TOL_HZ
 _SPAN_MARGIN_RATIO = 0.10
 _CHUNK_MARGIN_RATIO = 0.12
 _FALSE_TRIGGER_WINDOW_SEC = 0.45
@@ -68,26 +70,6 @@ _PHYSICS_FILTER_COOLDOWN_SEC = 120.0
 _TELEMETRY_MAX_SAMPLES = 720_000
 _TIMELINE_MAX_POINTS = 240
 _TIMELINE_INTERVAL_SEC = 0.25
-
-
-def _band_channel_profile(freq_hz: int) -> tuple[float, float, int, int]:
-    """Return `(lo_off_hz, hi_off_hz, sep_hz, snap_hz)` matched to the radio band of `freq_hz`.
-
-    Note: `sep_hz` is set ~70–80% of nominal channel spacing so adjacent channels
-    (e.g. 5 kHz HF or 12.5 kHz UHF) are never accidentally merged by FFT bin rounding.
-    - HF / MW (<30 MHz): 5 kHz channels -> ±3 kHz window (6 kHz), 3.5 kHz sep, 500 Hz snap
-    - FM Broadcast (87~108.5 MHz): wide channels -> ±90 kHz window (180 kHz), 50 kHz sep, 10 kHz snap
-    - Airband (108.5~137.5 MHz): 25 kHz AM voice -> ±5 kHz window (10 kHz), 15 kHz sep, 2.5 kHz snap
-    - VHF/UHF walkie-talkie / amateur / ISM: 12.5 kHz NFM -> ±6.25 kHz window (12.5 kHz), 10 kHz sep, 2.5 kHz snap
-    """
-    f = int(freq_hz)
-    if f < 30_000_000:
-        return -3_000.0, 3_000.0, 3_500, 500
-    if 87_000_000 <= f <= 108_500_000:
-        return -90_000.0, 90_000.0, 50_000, 10_000
-    if 108_500_000 < f <= 137_500_000:
-        return -5_000.0, 5_000.0, 15_000, 2_500
-    return -6_250.0, 6_250.0, 10_000, 2_500
 
 
 def _bookmark_detect_window(bm: dict[str, Any]) -> tuple[float, float, int]:
@@ -103,7 +85,7 @@ def _bookmark_detect_window(bm: dict[str, Any]) -> tuple[float, float, int]:
     else:
         bw_num = 0
     if bw_num <= 0:
-        lo_off, hi_off, sep_hz, _ = _band_channel_profile(f_hz)
+        lo_off, hi_off, sep_hz, _ = infer_channel_profile(f_hz)
         return lo_off, hi_off, sep_hz
 
     bw = float(clamp_mode_bandwidth(mode or "NFM", bw_num))
@@ -171,23 +153,8 @@ class SentinelAgent:
         self.monitor_audio: bool = True           # Play live demodulated audio when locked & recording
         self.monitor_mode: str = "AUTO"           # "AUTO" | "WFM" | "NFM" | "AM" | "USB" | "LSB" | "CW"
 
-        # Auto-analyzed RF thresholds (live telemetry, read-only in UI)
-        self._auto_stats: dict[str, Any] = {
-            "floor_db": None,
-            "sigma_db": None,
-            "auto_snr_db": None,
-            "strong_snr_db": None,
-            "auto_min_peak_db": None,
-            "strong_min_peak_db": None,
-            "source_label": "待分析",
-        }
-        self._band_rf_stats: dict[str, dict[str, float]] = {}
-
-        # Reliable environment baseline tracking (exact freq + max/EMA/jitter + neighbor tolerance)
-        self._baseline: list[dict[str, Any]] = []
-        self._baseline_passes: dict[str, int] = {}
-        self._baseline_ready: set[str] = set()
-        self._pending_sudden: dict[int, int] = {}    # 25k bucket -> consecutive frame confirmation count
+        # Baseline, burst-confirmation, expiration cooldown, and CFAR auto-threshold tracker
+        self._tracker = SentinelBaselineTracker()
 
         self._status_text: str = "待机中（人工模式）"
         self._phase: str = "idle"
@@ -200,7 +167,6 @@ class SentinelAgent:
         self._recording_snr_db: float = 0.0
         self._events_captured_session: int = 0
         self._blocked_count_session: int = 0
-        self._cooldown: dict[int, tuple[float, int]] = {}  # freq_hz -> (expires_at_mono, tol_hz)
 
         self._stop_evt = threading.Event()
         self._skip_evt = threading.Event()
@@ -263,11 +229,7 @@ class SentinelAgent:
         if pref_m:
             return pref_m
         f = int(freq_hz if freq_hz is not None else (cur_f or self.engine.tuned_freq_hz))
-        if 87_000_000 <= f <= 108_500_000:
-            return "WFM"
-        if (108_500_000 < f <= 137_500_000) or f < 30_000_000:
-            return "AM"
-        return "NFM"
+        return infer_default_mode(f)
 
     def _snapshot_config_locked(self) -> dict[str, Any]:
         return {
@@ -352,11 +314,7 @@ class SentinelAgent:
         return self.get_status()
 
     def _clear_baseline_locked(self) -> None:
-        self._baseline.clear()
-        self._baseline_passes.clear()
-        self._baseline_ready.clear()
-        self._pending_sudden.clear()
-        self._cooldown.clear()
+        self._tracker.clear()
 
     def _get_live_auto_stats(self, running: bool, cached_auto: dict[str, Any]) -> dict[str, Any]:
         """Return the latest auto-analyzed thresholds, falling back to live spectrum when idle."""
@@ -396,12 +354,12 @@ class SentinelAgent:
                 "hangover_sec": self.hangover_sec,
                 "max_record_sec": self.max_record_sec,
                 "cooldown_sec": self.cooldown_sec,
-                "baseline_count": len(self._baseline),
+                "baseline_count": self._tracker.baseline_count,
                 "session_count": self._events_captured_session,
                 "blocked_count": self._blocked_count_session,
                 "bands": [dict(b) for b in self.bands],
             }
-            cached_auto = dict(self._auto_stats)
+            cached_auto = self._tracker.get_auto_stats_snapshot()
 
         if snap["running"]:
             snap["active_demod_mode"] = self.engine.demod.mode
@@ -484,9 +442,7 @@ class SentinelAgent:
     def remove_band(self, band_id: str) -> dict[str, Any]:
         with self._lock:
             self.bands = [b for b in self.bands if not (b.get("id") == band_id and b.get("custom"))]
-            self._baseline_passes.pop(band_id, None)
-            self._baseline_ready.discard(band_id)
-            self._baseline = [e for e in self._baseline if e.get("band_key") != band_id]
+            self._tracker.remove_band(band_id)
             snap = self._snapshot_config_locked()
         self._persist_config_snapshot(snap)
         return self.get_status()
@@ -563,23 +519,6 @@ class SentinelAgent:
     # ------------------------------------------------------------------
     # Reliable Multi-Pass Baseline & Trigger Evaluation Helpers
     # ------------------------------------------------------------------
-    @staticmethod
-    def _bucket(freq_hz: int, bucket_hz: int = _BUCKET_HZ) -> int:
-        step = max(1_000, int(bucket_hz))
-        return int(round(freq_hz / float(step))) * step
-
-    def _in_cooldown(self, freq_hz: int, tol_hz: int = _BUCKET_HZ) -> bool:
-        now = time.monotonic()
-        f = int(freq_hz)
-        tol = max(1_000, int(tol_hz))
-        with self._lock:
-            for cf, (exp_ts, ctol) in list(self._cooldown.items()):
-                if now >= exp_ts:
-                    self._cooldown.pop(cf, None)
-                elif abs(f - cf) <= max(tol, ctol):
-                    return True
-            return False
-
     def _mark_cooldown(
         self,
         freq_hz: int,
@@ -587,10 +526,7 @@ class SentinelAgent:
         duration_sec: Optional[float] = None,
     ) -> None:
         dur = self.cooldown_sec if duration_sec is None else float(duration_sec)
-        if dur <= 0.0:
-            return
-        with self._lock:
-            self._cooldown[int(freq_hz)] = (time.monotonic() + dur, max(1_000, int(tol_hz)))
+        self._tracker.mark_cooldown(freq_hz, dur, tol_hz=tol_hz)
 
     def _stage1_should_skip(
         self,
@@ -609,94 +545,6 @@ class SentinelAgent:
         self._status_text = f"🛡 快筛拦截干扰 {freq_hz/1e6:.4f}M ({conf}%)"
         return True
 
-    def _update_auto_stats(self, band_key: str, label: str, stats: dict[str, float]) -> dict[str, float]:
-        with self._lock:
-            prev = self._band_rf_stats.get(band_key)
-            if prev is None:
-                merged = dict(stats)
-            else:
-                alpha = 0.35
-                merged = {
-                    "floor_db": round(prev["floor_db"] * (1 - alpha) + stats["floor_db"] * alpha, 1),
-                    "sigma_db": round(prev["sigma_db"] * (1 - alpha) + stats["sigma_db"] * alpha, 2),
-                    "auto_snr_db": round(prev["auto_snr_db"] * (1 - alpha) + stats["auto_snr_db"] * alpha, 1),
-                    "strong_snr_db": round(prev["strong_snr_db"] * (1 - alpha) + stats["strong_snr_db"] * alpha, 1),
-                    "auto_min_peak_db": round(prev["auto_min_peak_db"] * (1 - alpha) + stats["auto_min_peak_db"] * alpha, 1),
-                    "strong_min_peak_db": round(prev["strong_min_peak_db"] * (1 - alpha) + stats["strong_min_peak_db"] * alpha, 1),
-                }
-            self._band_rf_stats[band_key] = merged
-            self._auto_stats = {**merged, "source_label": label}
-            return merged
-
-    def _upsert_baseline(self, freq_hz: int, snr_db: float, band_key: str, tol_hz: int = _BASELINE_TOL_HZ) -> None:
-        """Record or refine a steady background signal with neighbor-tolerant frequency matching."""
-        with self._lock:
-            best = None
-            best_diff = tol_hz + 1
-            for entry in self._baseline:
-                diff = abs(entry["freq_hz"] - freq_hz)
-                if diff <= tol_hz and diff < best_diff:
-                    best = entry
-                    best_diff = diff
-            if best is None:
-                self._baseline.append(
-                    {
-                        "freq_hz": int(freq_hz),
-                        "max_snr": float(snr_db),
-                        "ema_snr": float(snr_db),
-                        "jitter_db": 1.5,
-                        "hits": 1,
-                        "quiet_passes": 0,
-                        "band_key": band_key,
-                    }
-                )
-            else:
-                delta = abs(float(snr_db) - best["ema_snr"])
-                best["ema_snr"] = best["ema_snr"] * 0.72 + float(snr_db) * 0.28
-                best["max_snr"] = max(best["max_snr"] * 0.99, float(snr_db))
-                best["jitter_db"] = max(1.0, min(8.0, best["jitter_db"] * 0.75 + delta * 0.25))
-                best["hits"] += 1
-                best["quiet_passes"] = 0
-
-    def _decay_baseline_region(
-        self,
-        seen_freqs: list[int],
-        f_lo: int,
-        f_hi: int,
-        tol_hz: int = _BASELINE_TOL_HZ,
-        max_quiet: int = 6,
-    ) -> None:
-        with self._lock:
-            kept: list[dict[str, Any]] = []
-            for entry in self._baseline:
-                ef = entry["freq_hz"]
-                if f_lo <= ef <= f_hi:
-                    matched = any(abs(sf - ef) <= tol_hz for sf in seen_freqs)
-                    if matched:
-                        entry["quiet_passes"] = 0
-                        kept.append(entry)
-                    else:
-                        entry["quiet_passes"] += 1
-                        if entry["quiet_passes"] < max_quiet:
-                            kept.append(entry)
-                else:
-                    kept.append(entry)
-            self._baseline = kept
-
-    def _is_sudden_candidate(self, freq_hz: int, snr_db: float, tol_hz: int = _BASELINE_TOL_HZ) -> bool:
-        """Reliable sudden/burst check:
-        1. Neighbor-tolerant matching (±tol_hz) prevents FFT/bucket boundary jitter false triggers.
-        2. Existing baseline carriers only re-trigger if they surge well above max_snr + fading jitter.
-        """
-        with self._lock:
-            matches = [e for e in self._baseline if abs(e["freq_hz"] - freq_hz) <= tol_hz]
-            if not matches:
-                return True
-            ref_max = max(e["max_snr"] for e in matches)
-            ref_jitter = max(e["jitter_db"] for e in matches)
-        surge_margin = max(9.0, 2.5 * ref_jitter)
-        return float(snr_db) >= (ref_max + surge_margin)
-
     def _should_trigger_candidate(
         self,
         freq_hz: int,
@@ -707,7 +555,7 @@ class SentinelAgent:
         tol_hz: int = _BASELINE_TOL_HZ,
     ) -> tuple[bool, str]:
         """Evaluate the selected mutually-exclusive strategy against automatic CFAR thresholds."""
-        if self.store.is_ignored(freq_hz) or self._in_cooldown(freq_hz, tol_hz=tol_hz):
+        if self.store.is_ignored(freq_hz) or self._tracker.in_cooldown(freq_hz, tol_hz=tol_hz):
             return False, ""
         auto_snr = rf_stats["auto_snr_db"]
         auto_min_pk = rf_stats["auto_min_peak_db"]
@@ -719,7 +567,6 @@ class SentinelAgent:
 
         with self._lock:
             strat = self.strategy
-            ready = band_key in self._baseline_ready
 
         if strat == "all_active":
             return True, STRATEGY_LABELS["all_active"]
@@ -730,7 +577,7 @@ class SentinelAgent:
             return False, ""
 
         if strat == "sudden":
-            if ready and self._is_sudden_candidate(freq_hz, snr_db, tol_hz=tol_hz):
+            if self._tracker.is_ready(band_key) and self._tracker.is_sudden_candidate(freq_hz, snr_db, tol_hz=tol_hz):
                 return True, STRATEGY_LABELS["sudden"]
             return False, ""
 
@@ -1021,7 +868,7 @@ class SentinelAgent:
         self._current_freq_hz = freq_hz
         self._recording_sec = 0.0
 
-        lo_def, hi_def, sep_def, _ = _band_channel_profile(freq_hz)
+        lo_def, hi_def, sep_def, _ = infer_channel_profile(freq_hz)
         win_hz = detect_window_hz if detect_window_hz is not None else (lo_def, hi_def)
         detect_bw_hz = max(300, int(round(float(win_hz[1]) - float(win_hz[0]))))
         eff_tol = int(tol_hz) if tol_hz is not None else sep_def
@@ -1217,7 +1064,7 @@ class SentinelAgent:
 
         # Absorb persistent signal into baseline so sudden strategy won't repeatedly re-trigger on it
         if end_reason == "max_duration":
-            self._upsert_baseline(freq_hz, snr_db_max, band_key)
+            self._tracker.upsert(freq_hz, snr_db_max, band_key)
 
         telemetry["end_reason"] = end_reason
         info = self.engine.info
@@ -1329,7 +1176,6 @@ class SentinelAgent:
             "denoise_strength": round(eff_strength, 3),
             "audio_url": f"/api/clips/{tag}?t={int(time.time() * 1000)}",
             "duration_sec": dur_sec,
-            "has_meta": True,
         }
         self.store.set_event_preview(key, result)
         return result
@@ -1385,30 +1231,29 @@ class SentinelAgent:
             return
         center = self.engine.sdr.center_freq_hz
         sr = self.engine.sdr.sample_rate_hz
-        lo_off, hi_off, sep_hz, snap_hz = _band_channel_profile(center)
+        lo_off, hi_off, sep_hz, snap_hz = infer_channel_profile(center)
         tol_hz = max(sep_hz, int(round(sep_hz * 1.2)))
         n = spec.size
         margin = int(n * _SPAN_MARGIN_RATIO)
         inner = spec[margin : n - margin]
-        rf_stats = self._update_auto_stats("span", "当前视宽", analyze_spectrum_thresholds(inner))
+        rf_stats = self._tracker.update_auto_stats("span", "当前视宽", analyze_spectrum_thresholds(inner))
 
         # Multi-frame baseline learning (6 frames over ~2.1s) for reliable sudden detection
-        if self._uses_baseline and ("span" not in self._baseline_ready):
+        if self._uses_baseline and not self._tracker.is_ready("span"):
             req_passes = 6
-            done = self._baseline_passes.get("span", 0)
             sub_snr = max(4.5, rf_stats["auto_snr_db"] * 0.55)
             peaks = self._extract_span_peaks(
                 spec, center, sr, rf_stats, min_snr_db=sub_snr, min_sep_hz=sep_hz, snap_hz=snap_hz
             )
             for f_hz, _val, snr in peaks:
-                self._upsert_baseline(f_hz, snr, "span", tol_hz=tol_hz)
-            done += 1
+                self._tracker.upsert(f_hz, snr, "span", tol_hz=tol_hz)
+            done, ready = self._tracker.advance_pass("span", req_passes)
             with self._lock:
-                self._baseline_passes["span"] = done
-                self._status_text = f"基线学习 ({done}/{req_passes}) · 当前视宽"
-                if done >= req_passes:
-                    self._baseline_ready.add("span")
-                    self._status_text = f"守候中 · 当前视宽 [{self._active_strategy_summary()}]"
+                self._status_text = (
+                    f"守候中 · 当前视宽 [{self._active_strategy_summary()}]"
+                    if ready
+                    else f"基线学习 ({done}/{req_passes}) · 当前视宽"
+                )
             self._stop_evt.wait(0.35)
             return
 
@@ -1420,7 +1265,7 @@ class SentinelAgent:
         # Slowly decay baseline entries that genuinely disappeared over 12 consecutive checks
         if self._uses_baseline:
             seen_freqs = [f for f, _, _ in all_peaks]
-            self._decay_baseline_region(
+            self._tracker.decay_region(
                 seen_freqs,
                 int(center - sr * 0.42),
                 int(center + sr * 0.42),
@@ -1439,14 +1284,11 @@ class SentinelAgent:
                 continue
             if self._uses_baseline:
                 # Require 2 consecutive frames to eliminate single-frame RF spikes
-                b = self._bucket(f_hz, bucket_hz=sep_hz)
+                b = self._tracker.bucket(f_hz, bucket_hz=sep_hz)
                 active_sudden_buckets.add(b)
-                cnt = self._pending_sudden.get(b, 0) + 1
-                self._pending_sudden[b] = cnt
-                if cnt < 2:
+                if not self._tracker.confirm_pending(b, required=2):
                     continue
-                self._pending_sudden.pop(b, None)
-            sig_lo, sig_hi, sig_sep, _ = _band_channel_profile(f_hz)
+            sig_lo, sig_hi, sig_sep, _ = infer_channel_profile(f_hz)
             sig_tol = max(sig_sep, int(round(sig_sep * 1.2)))
             if self.noise_filter_mode != "tag_only":
                 wb_h = inspect_wideband_candidate(
@@ -1464,9 +1306,7 @@ class SentinelAgent:
             )
             return
 
-        for b in list(self._pending_sudden.keys()):
-            if b not in active_sudden_buckets:
-                self._pending_sudden.pop(b, None)
+        self._tracker.prune_pending(active_sudden_buckets)
 
         self._stop_evt.wait(0.25)
 
@@ -1478,15 +1318,15 @@ class SentinelAgent:
             return
 
         req_passes = 2
-        learning = self._uses_baseline and ("bookmarks" not in self._baseline_ready)
-        pass_no = self._baseline_passes.get("bookmarks", 0) + 1
+        learning = self._uses_baseline and not self._tracker.is_ready("bookmarks")
+        pass_no = self._tracker.get_pass_count("bookmarks") + 1
 
         for bm in bms:
             if self._stop_evt.is_set():
                 return
             f_hz = int(bm["freq_hz"])
             lo_off, hi_off, bm_tol = _bookmark_detect_window(bm)
-            if not learning and (self.store.is_ignored(f_hz) or self._in_cooldown(f_hz, tol_hz=bm_tol)):
+            if not learning and (self.store.is_ignored(f_hz) or self._tracker.in_cooldown(f_hz, tol_hz=bm_tol)):
                 continue
             self._phase = "scanning"
             self._current_freq_hz = f_hz
@@ -1504,7 +1344,7 @@ class SentinelAgent:
             n = spec.size
             margin = int(n * _CHUNK_MARGIN_RATIO)
             inner = spec[margin : n - margin]
-            rf_stats = self._update_auto_stats(f"bm_{f_hz}", bm["name"], analyze_spectrum_thresholds(inner))
+            rf_stats = self._tracker.update_auto_stats(f"bm_{f_hz}", bm["name"], analyze_spectrum_thresholds(inner))
             floor_db = rf_stats["floor_db"]
             bin_hz = self.engine.demod.sample_rate_hz / float(n)
             center_hz = self.engine.sdr.center_freq_hz if self.engine.sdr else f_hz
@@ -1519,7 +1359,7 @@ class SentinelAgent:
 
             if learning:
                 if snr >= max(4.5, rf_stats["auto_snr_db"] * 0.55):
-                    self._upsert_baseline(f_hz, snr, "bookmarks", tol_hz=bm_tol)
+                    self._tracker.upsert(f_hz, snr, "bookmarks", tol_hz=bm_tol)
                 continue
 
             ok, tag = self._should_trigger_candidate(f_hz, peak_db, snr, rf_stats, "bookmarks", tol_hz=bm_tol)
@@ -1546,15 +1386,12 @@ class SentinelAgent:
                 )
             elif self._uses_baseline:
                 if snr >= max(4.5, rf_stats["auto_snr_db"] * 0.65):
-                    self._upsert_baseline(f_hz, snr, "bookmarks", tol_hz=bm_tol)
+                    self._tracker.upsert(f_hz, snr, "bookmarks", tol_hz=bm_tol)
                 else:
-                    self._decay_baseline_region([], f_hz - bm_tol, f_hz + bm_tol, tol_hz=bm_tol, max_quiet=6)
+                    self._tracker.decay_region([], f_hz - bm_tol, f_hz + bm_tol, tol_hz=bm_tol, max_quiet=6)
 
         if learning:
-            with self._lock:
-                self._baseline_passes["bookmarks"] = pass_no
-                if pass_no >= req_passes:
-                    self._baseline_ready.add("bookmarks")
+            self._tracker.advance_pass("bookmarks", req_passes)
 
     def _step_patrol(self) -> None:
         with self._lock:
@@ -1572,13 +1409,13 @@ class SentinelAgent:
             band_id = str(band.get("id", band.get("label", "")))
             label = band.get("label", "")
             b_lo, b_hi = int(band["start_hz"]), int(band["end_hz"])
-            lo_off, hi_off, band_sep, _ = _band_channel_profile((b_lo + b_hi) // 2)
+            lo_off, hi_off, band_sep, _ = infer_channel_profile((b_lo + b_hi) // 2)
             b_step = int(band.get("step_hz", band_sep))
             tol_hz = max(band_sep, int(round(b_step * 0.85)))
 
             req_passes = 2 if (b_hi - b_lo) > 5_000_000 else 3
-            learning = self._uses_baseline and (band_id not in self._baseline_ready)
-            pass_no = self._baseline_passes.get(band_id, 0) + 1
+            learning = self._uses_baseline and not self._tracker.is_ready(band_id)
+            pass_no = self._tracker.get_pass_count(band_id) + 1
 
             self._status_text = (
                 f"基线学习 ({pass_no}/{req_passes}) · {label}"
@@ -1594,21 +1431,18 @@ class SentinelAgent:
                 restore_prev=False,
                 inspect_candidates=(not learning and self.noise_filter_mode != "tag_only"),
             )
-            rf_stats = self._update_auto_stats(band_id, label, band_rf)
+            rf_stats = self._tracker.update_auto_stats(band_id, label, band_rf)
 
             if learning:
                 for st in stations:
-                    self._upsert_baseline(int(st["freq_hz"]), float(st["snr_db"]), band_id, tol_hz=tol_hz)
-                with self._lock:
-                    self._baseline_passes[band_id] = pass_no
-                    if pass_no >= req_passes:
-                        self._baseline_ready.add(band_id)
+                    self._tracker.upsert(int(st["freq_hz"]), float(st["snr_db"]), band_id, tol_hz=tol_hz)
+                self._tracker.advance_pass(band_id, req_passes)
                 self._stop_evt.wait(0.20)
                 continue
 
             if self._uses_baseline:
                 seen_freqs = [int(st["freq_hz"]) for st in stations]
-                self._decay_baseline_region(seen_freqs, b_lo, b_hi, tol_hz=tol_hz, max_quiet=6)
+                self._tracker.decay_region(seen_freqs, b_lo, b_hi, tol_hz=tol_hz, max_quiet=6)
 
             candidates: list[tuple[dict[str, Any], str]] = []
             for st in stations:
@@ -1619,8 +1453,8 @@ class SentinelAgent:
                 ok, tag = self._should_trigger_candidate(f_hz, pk_db, snr_db, local_stats, band_id, tol_hz=tol_hz)
                 if ok:
                     candidates.append((st, tag))
-                elif self._uses_baseline and not self._is_sudden_candidate(f_hz, snr_db, tol_hz=tol_hz):
-                    self._upsert_baseline(f_hz, snr_db, band_id, tol_hz=tol_hz)
+                elif self._uses_baseline and not self._tracker.is_sudden_candidate(f_hz, snr_db, tol_hz=tol_hz):
+                    self._tracker.upsert(f_hz, snr_db, band_id, tol_hz=tol_hz)
 
             candidates.sort(key=lambda pair: float(pair[0]["snr_db"]), reverse=True)
 
@@ -1628,7 +1462,7 @@ class SentinelAgent:
                 if self._stop_evt.is_set():
                     return
                 st_freq = int(st["freq_hz"])
-                sig_lo, sig_hi, sig_sep, _ = _band_channel_profile(st_freq)
+                sig_lo, sig_hi, sig_sep, _ = infer_channel_profile(st_freq)
                 sig_tol = max(sig_sep, int(round(b_step * 0.85)))
                 if self._stage1_should_skip(st.get("wb_health"), st_freq, sig_tol):
                     continue

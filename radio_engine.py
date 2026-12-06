@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from audio_out import AudioOutput, WavRecorder
+from audio_out import AudioOutput
 from band_scanner import compute_max_hold_psd_db, estimate_adaptive_bandwidth, sweep_rf_band
 from bandplan import BANDPLAN_CATEGORIES, get_bandplan_segments
 from bookmarks import BAND_PRESETS, BookmarkStore
@@ -87,6 +87,8 @@ class RadioEngine:
         enable_audio: bool = True,
         require_web_client: bool = False,
         recordings_dir: Optional[str] = None,
+        sentinel_dir: Optional[str] = None,
+        bookmarks_path: Optional[str] = None,
         settings_path: Optional[str] = None,
         persist_settings: bool = True,
     ) -> None:
@@ -129,7 +131,6 @@ class RadioEngine:
 
         self.spectrum = SpectrumAnalyzer(fft_size=init_fft, avg_alpha=0.38)
         self.audio = AudioOutput(sample_rate=AUDIO_RATE_HZ, channels=AUDIO_CHANNELS, latency_ms=AUDIO_LATENCY_MS)
-        self.recorder = WavRecorder(output_dir=self.recordings_dir, sample_rate=AUDIO_RATE_HZ, channels=1)
         self.session_recorder = SessionRecorder(self.recordings_dir, audio_rate=AUDIO_RATE_HZ, channels=1)
         self.session_recorder.configure(
             pre_record_enabled=rec_cfg.get("pre_record_enabled", True),
@@ -137,13 +138,13 @@ class RadioEngine:
             iq_mode=rec_cfg.get("iq_mode", "full_span"),
             iq_bandwidth_hz=rec_cfg.get("iq_bandwidth_hz"),
         )
-        self.bookmarks = BookmarkStore()
+        self.bookmarks = BookmarkStore(bookmarks_path)
 
         self.ai = GPUNeuralEngine()
         self.sentinel = SentinelAgent(
             self,
             self.ai,
-            os.path.join(base_dir, "sentinel_data"),
+            sentinel_dir or os.path.join(base_dir, "sentinel_data"),
             settings=self.settings if self._persist_enabled else None,
         )
 
@@ -259,9 +260,7 @@ class RadioEngine:
             self._thread.start()
 
     def _recording_summary(self, rec_st: dict[str, Any]) -> tuple[bool, float]:
-        active = bool(rec_st["active"] or self.recorder.active)
-        rec_sec = rec_st["duration_sec"] if rec_st["active"] else round(self.recorder.duration_sec, 1)
-        return active, rec_sec
+        return bool(rec_st["active"]), float(rec_st["duration_sec"])
 
     def _open_and_init_sdr(self) -> None:
         sdr = open_sdr(
@@ -362,7 +361,6 @@ class RadioEngine:
         if self._health_worker is not None:
             self._health_worker.join(timeout=1.5)
             self._health_worker = None
-        self.recorder.stop()
         self.audio.stop()
         with self._hw_lock, self._state_lock:
             if self.sdr is not None:
@@ -477,8 +475,6 @@ class RadioEngine:
                 if not is_sentinel:
                     # Feed synced session recorder with the exact heard audio (post-denoise & top-level volume)
                     self.session_recorder.push_audio(heard_audio)
-                    if self.recorder.active:
-                        self.recorder.write(heard_audio)
 
                 # Hand off directly to AudioOutput's continuous-paced jitter buffer
                 if self.enable_audio:
@@ -582,7 +578,6 @@ class RadioEngine:
                 # Disable manual squelch during sentinel live monitor so captured signals are always audible
                 self.demod.squelch_db = None
         self.session_recorder.set_sentinel_suspended(True)
-        self.recorder.stop()
         self._reset_audio_pipeline(flush_output=True, reset_ai=True)
 
     def on_sentinel_stop(self, restore_manual: bool = True) -> None:
@@ -1244,22 +1239,6 @@ class RadioEngine:
         self._save_settings("hardware", hw_patch)
         self._save_settings("tuner", tuner_patch)
         return self.get_state()
-
-    def toggle_recording(self, action: str = "toggle", custom_path: Optional[str] = None) -> dict[str, Any]:
-        """CLI & legacy WAV recording toggle."""
-        self._require_sdr()
-        self._require_manual_mode()
-        action = action.lower()
-        saved_path: Optional[str] = None
-        if action == "start" or (action == "toggle" and not self.recorder.active):
-            if self._paused:
-                self.set_paused(False)
-            saved_path = self.recorder.start(self.tuned_freq_hz, self.demod.mode, custom_path=custom_path)
-        elif action == "stop" or (action == "toggle" and self.recorder.active):
-            saved_path = self.recorder.stop()
-        st = self.get_state()
-        st["last_recording_path"] = saved_path
-        return st
 
     def _run_band_sweep(
         self,

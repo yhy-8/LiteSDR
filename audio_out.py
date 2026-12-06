@@ -1,5 +1,5 @@
 """Lightweight Linux audio playback (PipeWire pw-cat / PulseAudio / ALSA)
-plus streaming WAV audio recorder.
+plus WAV export utilities.
 """
 
 from __future__ import annotations
@@ -342,77 +342,3 @@ class AudioOutput:
             if proc is not None:
                 self._close_stream(proc.stdin)
                 self._close_stream(proc.stderr)
-
-
-class WavRecorder:
-    """Thread-safe streaming 16-bit stereo/mono WAV recorder."""
-
-    def __init__(self, output_dir: str, sample_rate: int = 48_000, channels: int = 2) -> None:
-        self.output_dir = output_dir
-        self.sample_rate = int(sample_rate)
-        self.channels = int(channels)
-        self._lock = threading.Lock()
-        self._wf: Optional[wave.Wave_write] = None
-        self.filepath: Optional[str] = None
-        self.started_at: float = 0.0
-        self.samples_written: int = 0
-
-    @property
-    def active(self) -> bool:
-        return self._wf is not None
-
-    @property
-    def duration_sec(self) -> float:
-        with self._lock:
-            if self._wf is None:
-                return 0.0
-            return self.samples_written / float(self.sample_rate)
-
-    def start(self, freq_hz: int, mode: str, custom_path: Optional[str] = None) -> str:
-        with self._lock:
-            if self._wf is not None:
-                self._close_locked()
-            if custom_path:
-                path = os.path.abspath(custom_path)
-                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            else:
-                os.makedirs(self.output_dir, exist_ok=True)
-                ts = time.strftime("%Y%m%d_%H%M%S")
-                freq_mhz = freq_hz / 1e6
-                fname = f"sdr_{freq_mhz:.3f}MHz_{mode}_{ts}.wav"
-                path = os.path.join(self.output_dir, fname)
-            wf = wave.open(path, "wb")
-            wf.setnchannels(self.channels)
-            wf.setsampwidth(2)
-            wf.setframerate(self.sample_rate)
-            self._wf = wf
-            self.filepath = path
-            self.started_at = time.time()
-            self.samples_written = 0
-            return path
-
-    def write(self, audio_f32: np.ndarray) -> None:
-        if self._wf is None or audio_f32.size == 0:
-            return
-        pcm, n_frames = float32_to_pcm16_bytes(audio_f32, channels=self.channels)
-        with self._lock:
-            if self._wf is not None:
-                try:
-                    self._wf.writeframes(pcm)
-                    self.samples_written += n_frames
-                except OSError:
-                    self._close_locked()
-
-    def _close_locked(self) -> Optional[str]:
-        path = self.filepath
-        if self._wf is not None:
-            try:
-                self._wf.close()
-            except Exception:
-                pass
-            self._wf = None
-        return path
-
-    def stop(self) -> Optional[str]:
-        with self._lock:
-            return self._close_locked()

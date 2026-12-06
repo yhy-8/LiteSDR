@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
+from bandplan import infer_fallback_bw
 from bookmarks import format_frequency
 from dsp import MODE_SPECS, clamp_mode_bandwidth, compute_avg_psd_power, get_hann_window
 from sdr_device import BaseSDRDevice, DeviceInfo
@@ -387,16 +388,8 @@ def _snap_bw_hz(bw_hz: float) -> int:
 
 def _band_fallback_bw(mode: str, freq_hz: Optional[int]) -> int:
     m = mode.upper()
-    if freq_hz is not None:
-        f = int(freq_hz)
-        if m == "AM" and f < 30_000_000:
-            return 6_000
-        if m == "AM" and 108_500_000 < f <= 137_500_000:
-            return 10_000
-        if m == "WFM" and 87_000_000 <= f <= 108_500_000:
-            return 180_000
     spec = MODE_SPECS.get(m, MODE_SPECS["NFM"])
-    return int(spec.default_bw_hz)
+    return infer_fallback_bw(m, freq_hz, int(spec.default_bw_hz))
 
 
 def estimate_adaptive_bandwidth(

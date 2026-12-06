@@ -146,11 +146,8 @@ class EventStore(SQLiteStoreBase):
                 iq_file TEXT NOT NULL,
                 meta_file TEXT NOT NULL,
                 file_size_bytes INTEGER NOT NULL,
-                analysis_status TEXT NOT NULL DEFAULT '',
-                analysis_json TEXT NOT NULL DEFAULT '{}',
                 telemetry_json TEXT NOT NULL DEFAULT '{}',
-                preview_json TEXT NOT NULL DEFAULT '{}',
-                starred INTEGER NOT NULL DEFAULT 0
+                preview_json TEXT NOT NULL DEFAULT '{}'
             )
             """
         )
@@ -169,119 +166,8 @@ class EventStore(SQLiteStoreBase):
         )
 
     def _init_db(self) -> None:
-        migrated = False
-        rename_clips: list[tuple[str, str]] = []
-        with self._lock:
-            with self._conn() as c:
-                self._create_tables_locked(c)
-
-                # Migrate legacy INTEGER AUTOINCREMENT `raw_captures` to natural stem TEXT PK
-                cap_info = {r["name"]: r["type"].upper() for r in c.execute("PRAGMA table_info(raw_captures)").fetchall()}
-                if "preview_json" not in cap_info:
-                    c.execute("ALTER TABLE raw_captures ADD COLUMN preview_json TEXT NOT NULL DEFAULT '{}'")
-                if cap_info.get("id", "TEXT") != "TEXT":
-                    rows = c.execute("SELECT * FROM raw_captures ORDER BY id ASC").fetchall()
-                    c.execute("ALTER TABLE raw_captures RENAME TO _raw_captures_legacy")
-                    self._create_tables_locked(c)
-                    used_stems: set[str] = set()
-                    for r in rows:
-                        old_id = r["id"]
-                        stem = _capture_stem(r["iq_file"])
-                        base_stem = stem
-                        suffix_idx = 2
-                        while stem in used_stems:
-                            stem = f"{base_stem}_{suffix_idx}"
-                            suffix_idx += 1
-                        used_stems.add(stem)
-                        c.execute(
-                            """
-                            INSERT INTO raw_captures (
-                                id, created_at, ended_at, freq_hz, sample_rate_hz, duration_sec,
-                                peak_db, noise_floor_db, snr_db, occupied_bw_hz, end_reason,
-                                iq_file, meta_file, file_size_bytes, analysis_status,
-                                analysis_json, telemetry_json, preview_json, starred
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                stem,
-                                r["created_at"],
-                                r["ended_at"],
-                                int(r["freq_hz"]),
-                                int(r["sample_rate_hz"]),
-                                float(r["duration_sec"]),
-                                float(r["peak_db"]),
-                                float(r["noise_floor_db"]),
-                                float(r["snr_db"]),
-                                float(r["occupied_bw_hz"]),
-                                r["end_reason"],
-                                r["iq_file"],
-                                r["meta_file"],
-                                int(r["file_size_bytes"]),
-                                r["analysis_status"],
-                                r["analysis_json"],
-                                r["telemetry_json"],
-                                r["preview_json"] if "preview_json" in r.keys() else "{}",
-                                int(r["starred"]),
-                            ),
-                        )
-                        old_clip = os.path.join(self.clips_dir, f"cap_{old_id}.wav")
-                        new_clip = os.path.join(self.clips_dir, f"{stem}.wav")
-                        if os.path.isfile(old_clip) and not os.path.exists(new_clip):
-                            rename_clips.append((old_clip, new_clip))
-                    c.execute("DROP TABLE _raw_captures_legacy")
-                    migrated = True
-
-                # Migrate legacy `ignore_list` off AUTOINCREMENT so `sqlite_sequence` is eliminated
-                ig_cols = {r["name"] for r in c.execute("PRAGMA table_info(ignore_list)").fetchall()}
-                if "source" not in ig_cols:
-                    c.execute("ALTER TABLE ignore_list ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
-                if "enabled" not in ig_cols:
-                    c.execute("ALTER TABLE ignore_list ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
-                ig_sql_row = c.execute(
-                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='ignore_list'"
-                ).fetchone()
-                if ig_sql_row and "AUTOINCREMENT" in (ig_sql_row["sql"] or "").upper():
-                    ig_rows = c.execute("SELECT * FROM ignore_list ORDER BY freq_hz ASC").fetchall()
-                    c.execute("ALTER TABLE ignore_list RENAME TO _ignore_list_legacy")
-                    self._create_tables_locked(c)
-                    for idx, r in enumerate(ig_rows, start=1):
-                        c.execute(
-                            """
-                            INSERT INTO ignore_list (id, freq_hz, tolerance_hz, reason, source, enabled, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                idx,
-                                int(r["freq_hz"]),
-                                int(r["tolerance_hz"]),
-                                str(r["reason"]),
-                                str(r["source"]),
-                                int(r["enabled"]),
-                                str(r["created_at"]),
-                            ),
-                        )
-                    c.execute("DROP TABLE _ignore_list_legacy")
-                    migrated = True
-
-                # Drop empty legacy table from older versions if present
-                legacy = c.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='events'"
-                ).fetchone()
-                if legacy:
-                    cnt = int(c.execute("SELECT COUNT(*) FROM events").fetchone()[0])
-                    if cnt == 0:
-                        c.execute("DROP TABLE events")
-                        migrated = True
-
-                self._cleanup_sqlite_sequence_locked(c)
-
-            for old_p, new_p in rename_clips:
-                try:
-                    os.replace(old_p, new_p)
-                except OSError:
-                    pass
-            if migrated:
-                self._vacuum_locked()
+        with self._lock, self._conn() as c:
+            self._create_tables_locked(c)
 
     def clip_filename(self, ev_id: str) -> str:
         safe = os.path.basename(str(ev_id).strip())
@@ -312,9 +198,8 @@ class EventStore(SQLiteStoreBase):
                 INSERT INTO raw_captures (
                     id, created_at, ended_at, freq_hz, sample_rate_hz, duration_sec,
                     peak_db, noise_floor_db, snr_db, occupied_bw_hz, end_reason,
-                    iq_file, meta_file, file_size_bytes, analysis_status,
-                    analysis_json, telemetry_json, preview_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '{}', ?, '{}')
+                    iq_file, meta_file, file_size_bytes, telemetry_json, preview_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
                 """,
                 (
                     cap_id,
@@ -341,7 +226,6 @@ class EventStore(SQLiteStoreBase):
         d = dict(row)
         ev_id = str(d["id"])
         d["id"] = ev_id
-        d["starred"] = bool(d.get("starred", 0))
         d["freq_text"] = format_frequency(d["freq_hz"])
         d["end_reason_label"] = END_REASON_LABELS.get(d.get("end_reason", ""), d.get("end_reason", ""))
         d["iq_url"] = f"/api/raw/{d['iq_file']}" if d.get("iq_file") else None
@@ -349,7 +233,6 @@ class EventStore(SQLiteStoreBase):
         d["file_size_mb"] = round(d.get("file_size_bytes", 0) / (1024 * 1024), 2)
         d["telemetry"] = self._parse_json_dict(d.pop("telemetry_json", "{}"))
         raw_prev = self._parse_json_dict(d.pop("preview_json", "{}"))
-        d.pop("analysis_json", None)
         d["preview"] = self._build_preview_dict(
             self.clips_dir,
             self.clip_filename(ev_id),
@@ -395,19 +278,11 @@ class EventStore(SQLiteStoreBase):
 
     def _remove_clips_locked(self, ev_id: str) -> None:
         key = os.path.basename(str(ev_id).strip())
-        self._remove_files_by_stem(
-            self.clips_dir,
-            key,
-            {f"{key}.wav", f"cap_{key}.wav"},
-            (f"{key}_", f"cap_{key}_"),
-        )
+        self._remove_files_by_stem(self.clips_dir, key, {f"{key}.wav"}, (f"{key}_",))
 
     def remove_clips(self, ev_id: str) -> None:
         with self._lock:
             self._remove_clips_locked(ev_id)
-
-    # Backwards-compatible internal alias
-    _remove_clips_for_event = remove_clips
 
     def sync_with_disk(self, vacuum_if_changed: bool = True) -> int:
         """Prune stale DB rows whose raw IQ files were deleted on disk, plus orphan clips/meta."""
@@ -449,10 +324,6 @@ class EventStore(SQLiteStoreBase):
             valid_clip_names = {self.clip_filename(vid) for vid in valid_ids}
             self._prune_orphan_wavs_locked(self.clips_dir, valid_clip_names)
         return len(stale_ids)
-
-    def prune_orphan_clips(self) -> int:
-        """Backwards-compatible alias for sync_with_disk()."""
-        return self.sync_with_disk(vacuum_if_changed=True)
 
     def delete_event(self, ev_id: str) -> None:
         key = str(ev_id)

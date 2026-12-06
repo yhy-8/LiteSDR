@@ -51,9 +51,6 @@ export function formatAiDeviceLabel(ai, cudaPrefix = "") {
 }
 
 export function buildAudioAiTipHtml(res) {
-  if (res && res.has_meta === false) {
-    return `<span class="tip-wrap"><span class="tip-badge">?</span><span class="tip-box"><div><b>说明：</b>历史缓存音频</div><span class="tip-muted">重新解调后将保存并展示完整参数</span></span></span>`;
-  }
   const segRow = (res && res.freq_hz && res.t_start !== undefined && res.t_end !== undefined)
     ? `<div><b>选区：</b>${(res.freq_hz / 1e6).toFixed(4)} MHz (${res.t_start}~${res.t_end}s)</div>`
     : "";

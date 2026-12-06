@@ -83,17 +83,6 @@ class SQLiteStoreBase:
                 self._vacuum_locked()
 
     @staticmethod
-    def _cleanup_sqlite_sequence_locked(c: sqlite3.Connection) -> None:
-        seq_tbl = c.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
-        ).fetchone()
-        if seq_tbl:
-            try:
-                c.execute("DELETE FROM sqlite_sequence")
-            except sqlite3.OperationalError:
-                pass
-
-    @staticmethod
     def _alloc_unique_id_locked(c: sqlite3.Connection, table: str, stem: str) -> str:
         candidate = stem
         suffix_idx = 2
@@ -127,7 +116,6 @@ class SQLiteStoreBase:
             mtime_ms = int(time.time() * 1000)
         preview: dict[str, Any] = {
             "audio_url": f"{url_prefix}/{preview_name}?t={mtime_ms}",
-            "has_meta": bool(raw_prev),
         }
         for k in allowed_keys:
             if k in raw_prev:

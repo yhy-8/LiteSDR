@@ -579,9 +579,6 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
             store.remove_ignore(int(body["id"]))
         self._send_json({"events": store.list_events(), "sentinel": self.engine.sentinel.get_status()})
 
-    def _post_record(self, body: dict[str, Any]) -> None:
-        self._send_json(self.engine.toggle_recording(action=str(body.get("action", "toggle"))))
-
     def _post_scan(self, body: dict[str, Any]) -> None:
         start_hz = _parse_freq_arg(body, "start_text", "start_hz")
         end_hz = _parse_freq_arg(body, "end_text", "end_hz")
@@ -660,7 +657,6 @@ _POST_ROUTES: dict[str, Callable[[_SDRRequestHandler, dict[str, Any]], None]] = 
     "/api/sentinel/control": _SDRRequestHandler._post_sentinel_control,
     "/api/sentinel/preview": _SDRRequestHandler._post_sentinel_preview,
     "/api/sentinel/events": _SDRRequestHandler._post_sentinel_events,
-    "/api/record": _SDRRequestHandler._post_record,
     "/api/scan": _SDRRequestHandler._post_scan,
     "/api/bookmarks": _SDRRequestHandler._post_bookmarks,
 }

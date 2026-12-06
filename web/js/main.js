@@ -6,10 +6,13 @@
 
 import { getWebClientId, initAudioEvents, reportActivePage, syncAudioRouting } from "./audio.js";
 import {
-  applyLiveState, applyLiveStreamHeader, applyLiveUiSettings, autoRangeSpec, initLive,
-  isLiveDragging, pushLiveWaterfallRow, resizeCanvases, setMode, setZoom, syncViewCenter,
-  togglePause, tuneFreq, updateLiveSignalHealth, updateOperatingModeUI, updateRecordingStripUI, updateSMeter,
+  applyLiveState, applyLiveStreamHeader, applyLiveUiSettings, initLive,
+  isLiveDragging, setMode, togglePause, tuneFreq, updateLiveSignalHealth,
+  updateOperatingModeUI, updateRecordingStripUI, updateSMeter,
 } from "./live.js";
+import {
+  autoRangeSpec, pushLiveWaterfallRow, resizeCanvases, setZoom, syncViewCenter,
+} from "./live_canvas.js";
 import { hasActiveReplay, initReplay, loadSessionsList, renderReplayWaterfall } from "./replay.js";
 import {
   applySentinelStreamStatus, drawSentinelMiniSpectrum, initSentinel, loadSentinelEvents,

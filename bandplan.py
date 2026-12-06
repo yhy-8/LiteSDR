@@ -230,3 +230,47 @@ def lookup_bandplan(freq_hz: float, custom_segments: Any = None) -> Optional[dic
                 best = seg
                 best_key = key
     return best
+
+
+def infer_default_mode(freq_hz: int) -> str:
+    """Infer standard demodulation mode from frequency band (WFM / AM / NFM)."""
+    f = int(freq_hz)
+    if 87_000_000 <= f <= 108_500_000:
+        return "WFM"
+    if (108_500_000 < f <= 137_500_000) or f < 30_000_000:
+        return "AM"
+    return "NFM"
+
+
+def infer_channel_profile(freq_hz: int) -> tuple[float, float, int, int]:
+    """Return `(lo_off_hz, hi_off_hz, sep_hz, snap_hz)` matched to the radio band of `freq_hz`.
+
+    Note: `sep_hz` is set ~70-80% of nominal channel spacing so adjacent channels
+    (e.g. 5 kHz HF or 12.5 kHz UHF) are never accidentally merged by FFT bin rounding.
+    - HF / MW (<30 MHz): 5 kHz channels -> +-3 kHz window (6 kHz), 3.5 kHz sep, 500 Hz snap
+    - FM Broadcast (87~108.5 MHz): wide channels -> +-90 kHz window (180 kHz), 50 kHz sep, 10 kHz snap
+    - Airband (108.5~137.5 MHz): 25 kHz AM voice -> +-5 kHz window (10 kHz), 15 kHz sep, 2.5 kHz snap
+    - VHF/UHF walkie-talkie / amateur / ISM: 12.5 kHz NFM -> +-6.25 kHz window (12.5 kHz), 10 kHz sep, 2.5 kHz snap
+    """
+    f = int(freq_hz)
+    if f < 30_000_000:
+        return -3_000.0, 3_000.0, 3_500, 500
+    if 87_000_000 <= f <= 108_500_000:
+        return -90_000.0, 90_000.0, 50_000, 10_000
+    if 108_500_000 < f <= 137_500_000:
+        return -5_000.0, 5_000.0, 15_000, 2_500
+    return -6_250.0, 6_250.0, 10_000, 2_500
+
+
+def infer_fallback_bw(mode: str, freq_hz: Optional[int], default_bw_hz: int) -> int:
+    """Return band-aware fallback demodulation bandwidth when adaptive OBW cannot lock."""
+    m = str(mode).upper()
+    if freq_hz is not None:
+        f = int(freq_hz)
+        if m == "AM" and f < 30_000_000:
+            return 6_000
+        if m == "AM" and 108_500_000 < f <= 137_500_000:
+            return 10_000
+        if m == "WFM" and 87_000_000 <= f <= 108_500_000:
+            return 180_000
+    return int(default_bw_hz)

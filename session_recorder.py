@@ -1047,7 +1047,6 @@ class SessionRecorder:
             "denoise_strength": round(eff_strength, 3),
             "duration_sec": round(n_frames / 48_000.0, 2),
             "audio_url": f"/api/recordings/preview/{out_name}?t={int(time.time() * 1000)}",
-            "has_meta": True,
         }
         self.store.set_session_preview(sid, result)
         return result
