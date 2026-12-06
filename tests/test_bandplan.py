@@ -27,11 +27,12 @@ class BandplanTest(unittest.TestCase):
             self.assertTrue(seg["label"].strip())
             self.assertTrue(seg["short"].strip())
             prev_end = seg["end_hz"]
-        self.assertEqual(BANDPLAN_SEGMENTS[0]["start_hz"], 526_500)
-        self.assertEqual(BANDPLAN_SEGMENTS[-1]["end_hz"], 1_200_000_000)
+        self.assertEqual(BANDPLAN_SEGMENTS[0]["start_hz"], 500_000)
+        self.assertEqual(BANDPLAN_SEGMENTS[-1]["end_hz"], 1_785_000_000)
 
     def test_lookup_key_national_allocations(self) -> None:
         cases = [
+            (518_000, "maritime", "NAVTEX"),
             (1_000_000, "broadcast", "中波"),
             (7_050_000, "amateur", "40m"),
             (10_000_000, "time", "BPM"),
@@ -44,6 +45,13 @@ class BandplanTest(unittest.TestCase):
             (433_920_000, "ism", "ISM"),
             (438_500_000, "amateur", "70cm"),
             (1_090_000_000, "air", "ADS-B"),
+            (1_296_000_000, "amateur", "23cm"),
+            (1_420_406_000, "sat", "中性氢"),
+            (1_545_000_000, "sat", "Inmarsat"),
+            (1_575_420_000, "sat", "GPS L1"),
+            (1_620_000_000, "sat", "铱星"),
+            (1_700_000_000, "sat", "HRPT"),
+            (1_750_000_000, "cellular", "1800M"),
         ]
         for freq_hz, expected_cat, keyword in cases:
             with self.subTest(freq_hz=freq_hz):

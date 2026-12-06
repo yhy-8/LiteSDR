@@ -1,8 +1,9 @@
-"""Unified ITU Region 3 & China National Radio Frequency Allocation Bandplan (0.5 - 1200 MHz).
+"""Unified ITU Region 3 & China National Radio Frequency Allocation Bandplan (0.5 - 1785 MHz).
 
 Aligned with 《中华人民共和国无线电频率划分规定》 and ITU Region 3 standards.
+Covers the full RTL-SDR (R820T2 / R828D / Blog V4) tuning range (0.5 - 1766+ MHz).
 Shared by:
-1. Frontend live spectrum Bandplan Overlay (`live.js` + `#hoverTip`)
+1. Frontend live spectrum Bandplan Overlay (`live_canvas.js` + `#hoverTip`)
 2. Physical Signal Health Inspector (`signal_inspector.py` Feature 6 prior context)
 3. Optional user custom annotations from `settings.json` (`ui.custom_bandplan`)
 """
@@ -26,7 +27,7 @@ BANDPLAN_CATEGORIES: dict[str, dict[str, str]] = {
     "custom": {"label": "自定义标注", "color": "#e879f9"},
 }
 
-# Comprehensive ITU Region 3 & China National Allocation Table (0.5265 MHz - 1200 MHz)
+# Comprehensive ITU Region 3 & China National Allocation Table (0.5 MHz - 1785 MHz)
 # Each entry:
 #   start_hz, end_hz: inclusive range in Hz
 #   label: full Chinese label (for hover tooltip & inspector)
@@ -38,6 +39,7 @@ BANDPLAN_CATEGORIES: dict[str, dict[str, str]] = {
 #   note: brief standard / practical note
 BANDPLAN_SEGMENTS: list[dict[str, Any]] = [
     # ==================== MF & HF (0.5 - 30 MHz) ====================
+    {"start_hz": 500_000, "end_hz": 526_500, "label": "海事安全 NAVTEX (518k)", "short": "NAVTEX", "mode": "FSK/CW", "step_hz": 1_000, "max_bw_hz": 4_000, "category": "maritime", "note": "518kHz 国际海事气象/航行警告广播"},
     {"start_hz": 526_500, "end_hz": 1_606_500, "label": "中波广播 MW", "short": "中波MW", "mode": "AM", "step_hz": 9_000, "max_bw_hz": 12_000, "category": "broadcast", "note": "国标9kHz栅格，夜间天波传播远"},
     {"start_hz": 1_606_500, "end_hz": 1_800_000, "label": "中波固定/海事", "short": "MF移动", "mode": "USB/AM", "step_hz": 3_000, "max_bw_hz": 10_000, "category": "maritime", "note": "固定/移动及无线电导航"},
     {"start_hz": 1_800_000, "end_hz": 2_000_000, "label": "业余 160m", "short": "业余160m", "mode": "LSB/CW", "step_hz": 1_000, "max_bw_hz": 4_000, "category": "amateur", "note": "夜间中波业余通联"},
@@ -154,7 +156,24 @@ BANDPLAN_SEGMENTS: list[dict[str, Any]] = [
     {"start_hz": 960_000_000, "end_hz": 1_089_000_000, "label": "航空测距 DME / 二次雷达", "short": "航空DME", "mode": "脉冲", "step_hz": 1_000_000, "max_bw_hz": 1_000_000, "category": "air", "note": "航空测距仪 DME 与 1030M 雷达询问"},
     {"start_hz": 1_089_000_000, "end_hz": 1_091_000_000, "label": "ADS-B 飞机应答 (1090M)", "short": "ADS-B", "mode": "脉冲/数字", "step_hz": 0, "max_bw_hz": 2_000_000, "category": "air", "note": "1090MHz 民航广播式自动相关监视"},
     {"start_hz": 1_091_000_000, "end_hz": 1_164_000_000, "label": "航空测距 DME / 导航", "short": "航空DME", "mode": "脉冲", "step_hz": 1_000_000, "max_bw_hz": 1_000_000, "category": "air", "note": "航空无线电导航 DME/TACAN"},
-    {"start_hz": 1_164_000_000, "end_hz": 1_200_000_000, "label": "卫星导航 GNSS (L5/北斗B2a)", "short": "GNSS导航", "mode": "扩频", "step_hz": 0, "max_bw_hz": 20_000_000, "category": "sat", "note": "1176.45MHz GPS L5 / 北斗 B2a 导航信号"},
+    {"start_hz": 1_164_000_000, "end_hz": 1_215_000_000, "label": "卫星导航 GNSS (L5/北斗B2)", "short": "GNSS L5/B2", "mode": "扩频", "step_hz": 0, "max_bw_hz": 20_000_000, "category": "sat", "note": "1176.45M GPS L5/北斗B2a · 1207.14M 北斗B2b"},
+
+    # ==================== L-Band (1215 - 1785 MHz) ====================
+    {"start_hz": 1_215_000_000, "end_hz": 1_240_000_000, "label": "卫星导航 GNSS (GPS L2)", "short": "GNSS L2", "mode": "扩频", "step_hz": 0, "max_bw_hz": 20_000_000, "category": "sat", "note": "1227.60MHz GPS L2 及卫星地球探测"},
+    {"start_hz": 1_240_000_000, "end_hz": 1_300_000_000, "label": "业余 23cm / 北斗 B3 导航", "short": "业余23cm", "mode": "NFM/SSB", "step_hz": 25_000, "max_bw_hz": 30_000, "category": "amateur", "note": "1268.52M 北斗B3I · 1296MHz 业余 23cm DX"},
+    {"start_hz": 1_300_000_000, "end_hz": 1_350_000_000, "label": "航空一次监视雷达 (L波段)", "short": "航空雷达", "mode": "脉冲", "step_hz": 0, "max_bw_hz": 10_000_000, "category": "air", "note": "民航航路远程一次雷达与无线电定位"},
+    {"start_hz": 1_350_000_000, "end_hz": 1_400_000_000, "label": "L波段固定/移动/定位", "short": "L段移动", "mode": "数字", "step_hz": 0, "max_bw_hz": 10_000_000, "category": "land", "note": "固定/移动及无线电定位业务"},
+    {"start_hz": 1_400_000_000, "end_hz": 1_427_000_000, "label": "射电天文 / 中性氢 21cm 谱线", "short": "射电氢线", "mode": "射电天文", "step_hz": 0, "max_bw_hz": 5_000_000, "category": "sat", "note": "1420.406MHz 银河系中性氢谱线（全球禁发无源保护）"},
+    {"start_hz": 1_427_000_000, "end_hz": 1_452_000_000, "label": "1.4G 无人机链路 / 政务宽带专网", "short": "1.4G专网", "mode": "OFDM/数字", "step_hz": 0, "max_bw_hz": 20_000_000, "category": "public", "note": "含国标 1430-1444MHz 无人机图传与应急专网"},
+    {"start_hz": 1_452_000_000, "end_hz": 1_492_000_000, "label": "L波段数字广播 DAB / 移动下行", "short": "L段DAB", "mode": "DAB/LTE", "step_hz": 0, "max_bw_hz": 20_000_000, "category": "broadcast", "note": "L波段数字声音广播与移动补充下行 (SDL)"},
+    {"start_hz": 1_492_000_000, "end_hz": 1_518_000_000, "label": "L波段固定/移动业务", "short": "L段固定", "mode": "数字", "step_hz": 0, "max_bw_hz": 10_000_000, "category": "land", "note": "固定与陆地移动无线通信"},
+    {"start_hz": 1_518_000_000, "end_hz": 1_559_000_000, "label": "海事卫星 Inmarsat / 卫通下行", "short": "Inmarsat", "mode": "BPSK/QPSK", "step_hz": 2_500, "max_bw_hz": 40_000, "category": "sat", "note": "1537-1545MHz Inmarsat STD-C / AERO 航空卫通下行"},
+    {"start_hz": 1_559_000_000, "end_hz": 1_610_000_000, "label": "卫星导航 GNSS (GPS L1/北斗B1)", "short": "GNSS L1/B1", "mode": "扩频", "step_hz": 0, "max_bw_hz": 20_000_000, "category": "sat", "note": "1561.1M 北斗B1I · 1575.42M GPS L1/北斗B1C · 1602M GLONASS"},
+    {"start_hz": 1_610_000_000, "end_hz": 1_626_500_000, "label": "铱星 Iridium / 低轨卫星移动", "short": "铱星Iridium", "mode": "QPSK/TDMA", "step_hz": 41_667, "max_bw_hz": 60_000, "category": "sat", "note": "1616-1626.5MHz 铱星 Iridium 突发寻呼与通信"},
+    {"start_hz": 1_626_500_000, "end_hz": 1_660_500_000, "label": "海事卫星 Inmarsat 上行 (MSS)", "short": "卫通上行", "mode": "数字", "step_hz": 0, "max_bw_hz": 200_000, "category": "sat", "note": "同步卫星移动通信终端上行频段"},
+    {"start_hz": 1_660_500_000, "end_hz": 1_670_000_000, "label": "射电天文 (OH 羟基谱线)", "short": "射电OH线", "mode": "射电天文", "step_hz": 0, "max_bw_hz": 5_000_000, "category": "sat", "note": "1665/1667MHz 星际羟基(OH)射电天文保护段"},
+    {"start_hz": 1_670_000_000, "end_hz": 1_710_000_000, "label": "气象卫星 L波段 HRPT (风云/NOAA)", "short": "气象HRPT", "mode": "BPSK/HRPT", "step_hz": 0, "max_bw_hz": 4_000_000, "category": "sat", "note": "1690-1710MHz 风云/NOAA/Meteor 高分辨云图下行"},
+    {"start_hz": 1_710_000_000, "end_hz": 1_785_000_000, "label": "4G/5G 1800M 上行 (B3/n3)", "short": "LTE 1800UL", "mode": "LTE/NR", "step_hz": 0, "max_bw_hz": 20_000_000, "category": "cellular", "note": "1710-1785MHz 移动/联通/电信 FDD Band 3 上行"},
 ]
 
 
