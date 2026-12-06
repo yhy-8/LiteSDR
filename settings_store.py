@@ -56,6 +56,7 @@ def get_default_settings() -> dict[str, Any]:
         "sentinel": {
             "watch_mode": "patrol",
             "strategy": "sudden",
+            "noise_filter_mode": "balanced",
             "monitor_audio": True,
             "monitor_mode": "AUTO",
             "bands": [dict(b) for b in DEFAULT_PATROL_BANDS],
@@ -70,6 +71,8 @@ def get_default_settings() -> dict[str, Any]:
             "scan_end": "108.0",
             "scan_step_khz": 100,
             "scan_snr": 7,
+            "bandplan_enabled": True,
+            "custom_bandplan": [],
         },
     }
 

@@ -8,7 +8,7 @@ import { getWebClientId, initAudioEvents, reportActivePage, syncAudioRouting } f
 import {
   applyLiveState, applyLiveStreamHeader, applyLiveUiSettings, autoRangeSpec, initLive,
   isLiveDragging, pushLiveWaterfallRow, resizeCanvases, setMode, setZoom, syncViewCenter,
-  togglePause, tuneFreq, updateOperatingModeUI, updateRecordingStripUI, updateSMeter,
+  togglePause, tuneFreq, updateLiveSignalHealth, updateOperatingModeUI, updateRecordingStripUI, updateSMeter,
 } from "./live.js";
 import { hasActiveReplay, initReplay, loadSessionsList, renderReplayWaterfall } from "./replay.js";
 import {
@@ -73,6 +73,8 @@ function applyStreamFrame(f) {
   state.sentinel.active_demod_bw_hz = f.sentinel_demod_bw_hz ?? null;
   state.sentinel.active_detect_bw_hz = f.sentinel_detect_bw_hz ?? null;
   state.sentinel.active_capture_sr_hz = f.sentinel_capture_sr_hz ?? null;
+  if (f.sentinel_session_count !== undefined) state.sentinel.session_count = f.sentinel_session_count;
+  if (f.sentinel_blocked_count !== undefined) state.sentinel.blocked_count = f.sentinel_blocked_count;
   state.specDbMin = f.db_min; state.specDbMax = f.db_max;
 
   if (!draggingLive) syncViewCenter(prevCenter, prevSr);
@@ -87,6 +89,7 @@ function applyStreamFrame(f) {
   }
 
   updateSMeter();
+  if (f.signal_health !== undefined) updateLiveSignalHealth(f.signal_health);
   updateOperatingModeUI();
   updateRecordingStripUI();
   syncSentinelLiveBadges();

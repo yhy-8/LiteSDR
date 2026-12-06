@@ -100,7 +100,13 @@
 
       <div class="smeter-box">
         <div class="smeter-head">
-          <span>信号强度</span>
+          <div class="smeter-head-left">
+            <span>信号强度</span>
+            <span id="liveHealthWrap" class="tip-wrap tip-below tip-right" style="display:none;">
+              <span id="liveHealthBadge" class="health-badge muted" style="cursor:help;">● 无信号</span>
+              <span id="liveHealthTip" class="tip-box health-tip-box">正在分析当前 VFO 射频特征...</span>
+            </span>
+          </div>
           <span id="sigText" style="color:var(--green)">-- dB</span>
         </div>
         <div class="smeter-bar">
@@ -133,6 +139,7 @@
           <input id="inpDbMax" class="free-num" type="number" min="-105" max="0" step="1" value="-25" style="width:46px;padding:2px 5px;font-size:11px;" title="瀑布图亮度上限 (dB)：支持直接输入、滚轮或↑/↓键调整 (Shift微调1 dB)">
           <span style="font-family:var(--mono);font-size:10px;color:var(--muted);">dB</span>
           <button id="btnAutoRange">自动</button>
+          <button id="btnBandplan" class="active" title="在频谱图顶部显示国际/国家无线电频率划分标尺 (0.5–1200 MHz)">标尺</button>
           <span id="fpsBadge" style="font-family:var(--mono)">-- fps</span>
         </div>
       </div>
@@ -245,6 +252,7 @@
       <div class="panel-col">
         <div class="section-title" style="flex-wrap:nowrap;">
           <span style="white-space:nowrap;">🛡️ 后台循环监听控制台</span>
+          <span id="sentSessionStats" style="font-family:var(--mono);font-size:10.5px;font-weight:400;color:var(--muted);white-space:nowrap;"></span>
         </div>
         <div id="sentinelStatusPill" class="pill" style="display:block;width:100%;height:24px;line-height:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0;" title="待机中">待机中</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -317,6 +325,16 @@
                 <option value="all_active">灵敏全捕捉（所有活跃信号）</option>
               </select>
               <div id="sentStrategyHint" style="font-size:10px;color:var(--muted);line-height:1.45;margin-top:2px;"></div>
+            </div>
+
+            <div class="field">
+              <label for="sentNoiseFilter">物理杂音过滤（纯物理特征体检）</label>
+              <select id="sentNoiseFilter">
+                <option value="tag_only">仅标注（不过滤）</option>
+                <option value="balanced" selected>标准净化（推荐默认）</option>
+                <option value="strict">严格纯净（仅留高可信有效信号）</option>
+              </select>
+              <div id="sentNoiseFilterHint" style="font-size:10px;color:var(--muted);line-height:1.45;margin-top:2px;"></div>
             </div>
           </div>
         </details>

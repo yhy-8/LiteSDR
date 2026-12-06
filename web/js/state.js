@@ -57,6 +57,10 @@ export const state = {
   autoRangedOnce: false,
   last_manual_gain_db: null,
   last_rec_iq_bw_hz: 240000,
+  bandplan: [],
+  bandplanCategories: {},
+  bandplanEnabled: true,
+  signalHealth: null,
 };
 
 const DEFAULT_MODE_BW_BOUNDS = {
@@ -113,6 +117,12 @@ export const STRATEGY_HINTS = {
   sudden: "多轮学习环境常驻信号基线（邻频容差防抖动+连续帧复核），自动屏蔽常驻干扰与常驻台，仅捕捉突发/新出现信号。",
   strong: "简单直接，无需等待基线；只要信号显著高于自动底噪（强信号门限）即立刻录制。",
   all_active: "灵敏普查，无需等待基线；任何超过自动动态门限的活跃信号均触发录制（适合发现弱台）。",
+};
+
+export const NOISE_FILTER_HINTS = {
+  tag_only: "零拦截：按原策略完整录制，归档后附带物理体检判定与可信度标签（适合初次探索陌生频段）。",
+  balanced: "推荐默认：宽带高把握梳状干扰快筛 + 锁定 1.5s 终审弃录杂音/死载波，仅触发临时冷却（120s），绝不误拉黑。",
+  strict: "严格纯净：仅保留物理体检判定为「有效信号」（可信度 ≥ 65%）的归档，其余干扰/死载波/低可信信号均自动丢弃。",
 };
 
 let toastTimer = null;

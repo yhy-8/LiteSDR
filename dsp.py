@@ -431,6 +431,8 @@ class Demodulator:
         self._audio_hp_lpf: StatefulRealFIR
         self._inter_rate = 240_000
         self.actual_audio_rate_hz: float = float(self.audio_rate_hz)
+        self.last_baseband_iq: Optional[np.ndarray] = None
+        self.last_baseband_rate_hz: float = float(self.audio_rate_hz)
         self.set_mode(mode)
 
     def _compute_decimation(self, mode: Optional[str] = None) -> tuple[int, int, int]:
@@ -506,6 +508,7 @@ class Demodulator:
             self._nb_chan_lpf.reset()
         self._deemph.reset()
         self._audio_hp_lpf.reset()
+        self.last_baseband_iq = None
 
     def _rebuild_filters(self) -> None:
         d1, d2, inter_rate = self._compute_decimation()
@@ -537,9 +540,12 @@ class Demodulator:
             self._deemph = StatefulRealFIR(deemph_taps)
         else:
             self._wfm_chan_lpf = None
-            # Stage 1: anti-alias decimation to intermediate rate (~240 kHz)
-            cutoff1 = min(inter_rate * 0.40, max(self.bandwidth_hz * 1.5, 25_000.0))
-            taps1 = design_lowpass_fir(cutoff1, self.sample_rate_hz, num_taps=35)
+            # Stage 1: anti-alias decimation to intermediate rate (~240 kHz).
+            # Keep full anti-alias passband (~0.40 * inter_rate) here while Stage 2 + nb_chan_lpf
+            # perform exact narrowband channel selectivity; this also gives the physical signal
+            # inspector mode-independent wideband VFO baseband IQ regardless of user mode/BW.
+            cutoff1 = inter_rate * 0.40
+            taps1 = design_lowpass_fir(cutoff1, self.sample_rate_hz, num_taps=41)
             self._stage1 = StatefulFIRDecimator(taps1, d1, is_complex=True)
 
             # Stage 2: decimate to audio rate; for narrow channels (< 12 kHz) perform final
@@ -618,15 +624,17 @@ class Demodulator:
         return audio * ramp
 
     def _demod_wfm(self, iq: np.ndarray) -> Optional[np.ndarray]:
-        z = self._stage1.process(iq)
-        if z.size == 0:
+        z1 = self._stage1.process(iq)
+        if z1.size == 0:
             return None
+        self.last_baseband_iq = z1
+        self.last_baseband_rate_hz = float(self._inter_rate)
+        z = z1
         if self._wfm_chan_lpf is not None:
             z = self._wfm_chan_lpf.process(z)
             if z.size == 0:
                 return None
         self._update_signal_db(z)
-
         demod = self._fm_discriminate(z)
         # Scale FM deviation (±75 kHz at ~240 kHz rate -> ~±1.96 rad)
         demod *= float(self._inter_rate / (2.0 * math.pi * _WFM_DEVIATION_HZ)) * _WFM_GAIN_SCALE
@@ -643,7 +651,12 @@ class Demodulator:
         return z
 
     def _demod_nfm(self, iq: np.ndarray) -> Optional[np.ndarray]:
-        z = self._narrowband_channel_filter(self._stage1.process(iq))
+        z1 = self._stage1.process(iq)
+        if z1.size == 0:
+            return None
+        self.last_baseband_iq = z1
+        self.last_baseband_rate_hz = float(self._inter_rate)
+        z = self._narrowband_channel_filter(z1)
         if z is None:
             return None
         self._update_signal_db(z)
@@ -655,7 +668,12 @@ class Demodulator:
         return audio - self._audio_hp_lpf.process(audio)
 
     def _demod_am(self, iq: np.ndarray) -> Optional[np.ndarray]:
-        z = self._narrowband_channel_filter(self._stage1.process(iq))
+        z1 = self._stage1.process(iq)
+        if z1.size == 0:
+            return None
+        self.last_baseband_iq = z1
+        self.last_baseband_rate_hz = float(self._inter_rate)
+        z = self._narrowband_channel_filter(z1)
         if z is None:
             return None
         self._update_signal_db(z)
@@ -669,6 +687,8 @@ class Demodulator:
         z1 = self._stage1.process(iq)
         if z1.size == 0:
             return None
+        self.last_baseband_iq = z1
+        self.last_baseband_rate_hz = float(self._inter_rate)
         if self.mode == "USB":
             bfo_hz = self.bandwidth_hz * 0.5
             shifted = self._freq_shift(z1, -bfo_hz, self._inter_rate)

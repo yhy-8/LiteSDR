@@ -75,13 +75,13 @@ def _compute_window_psd_db(
 
 
 def _merge_peaks(
-    peaks: list[tuple[int, float, float, Optional[dict[str, float]]]],
+    peaks: list[tuple[int, float, float, Optional[dict[str, float]], Optional[dict[str, Any]]]],
     min_sep_hz: int,
 ) -> list[dict[str, Any]]:
     peaks.sort(key=lambda x: x[0])
-    merged_raw: list[tuple[int, float, float, Optional[dict[str, float]]]] = []
+    merged_raw: list[tuple[int, float, float, Optional[dict[str, float]], Optional[dict[str, Any]]]] = []
     for item in peaks:
-        f_hz, _pwr, snr, _wstats = item
+        f_hz, _pwr, snr, _wstats, _wbh = item
         if merged_raw and abs(f_hz - merged_raw[-1][0]) < min_sep_hz:
             if snr > merged_raw[-1][2]:
                 merged_raw[-1] = item
@@ -89,7 +89,7 @@ def _merge_peaks(
             merged_raw.append(item)
 
     merged: list[dict[str, Any]] = []
-    for f_hz, pwr, snr, wstats in merged_raw:
+    for f_hz, pwr, snr, wstats, wbh in merged_raw:
         entry: dict[str, Any] = {
             "freq_hz": f_hz,
             "freq_text": format_frequency(f_hz),
@@ -98,6 +98,8 @@ def _merge_peaks(
         }
         if wstats is not None:
             entry["auto_stats"] = wstats
+        if wbh is not None:
+            entry["wb_health"] = wbh
         merged.append(entry)
     return merged
 
@@ -137,7 +139,7 @@ def extract_spectrum_peaks(
     if idxs.size == 0:
         return []
 
-    peaks: list[tuple[int, float, float, Optional[dict[str, float]]]] = []
+    peaks: list[tuple[int, float, float, Optional[dict[str, float]], Optional[dict[str, Any]]]] = []
     for idx in idxs.tolist():
         val = float(inner[idx])
         snr = val - fl
@@ -149,7 +151,7 @@ def extract_spectrum_peaks(
             continue
         if snap_step_hz >= 25_000:
             f_hz = int(round(f_hz / snap_step_hz) * snap_step_hz)
-        peaks.append((f_hz, val, snr, window_stats))
+        peaks.append((f_hz, val, snr, window_stats, None))
     return _merge_peaks(peaks, min_sep_hz=min_sep_hz)
 
 
@@ -165,6 +167,7 @@ def sweep_rf_band(
     restore_prev: bool = True,
     should_abort: Optional[Callable[[], bool]] = None,
     on_window_spectrum: Optional[Callable[[np.ndarray, int, int], None]] = None,
+    inspect_candidates: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, float], int]:
     """Sweep [start_hz, end_hz] with the hardware lock held by the caller.
 
@@ -183,10 +186,14 @@ def sweep_rf_band(
     smooth_hz = min(5_000.0, max(1_500.0, step_hz * 0.6))
     margin = int(fft_n * 0.14)
 
-    peaks: list[tuple[int, float, float, Optional[dict[str, float]]]] = []
+    peaks: list[tuple[int, float, float, Optional[dict[str, float]], Optional[dict[str, Any]]]] = []
     win_stats_list: list[dict[str, float]] = []
     last_center = prev_center
     use_auto = fixed_snr_db is None
+    wb_inspector = None
+    if inspect_candidates:
+        from signal_inspector import inspect_wideband_candidate
+        wb_inspector = inspect_wideband_candidate
 
     cur_center = lo + usable_bw // 2
     if cur_center > hi:
@@ -229,7 +236,8 @@ def sweep_rf_band(
                     if lo <= f_hz <= hi:
                         if step_hz >= 25_000:
                             f_hz = int(round(f_hz / step_hz) * step_hz)
-                        peaks.append((f_hz, val, snr, wstats))
+                        wbh = wb_inspector(db, cur_center, sr, f_hz) if wb_inspector is not None else None
+                        peaks.append((f_hz, val, snr, wstats, wbh))
 
             if cur_center + usable_bw // 2 >= hi:
                 break

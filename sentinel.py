@@ -37,6 +37,7 @@ from gpu_ai import render_demod_preview_wav
 from recording_store import complex_to_ci16_bytes
 from sentinel_store import EventStore, build_patrol_band, load_sigmf_iq, normalize_patrol_bands
 from settings_store import DEFAULT_PATROL_BANDS, SettingsStore, get_default_settings
+from signal_inspector import inspect_signal_physics, inspect_wideband_candidate
 
 if TYPE_CHECKING:
     from gpu_ai import GPUNeuralEngine
@@ -48,6 +49,12 @@ STRATEGY_LABELS = {
     "all_active": "灵敏全捕捉",
 }
 VALID_STRATEGIES = tuple(STRATEGY_LABELS.keys())
+NOISE_FILTER_LABELS = {
+    "tag_only": "仅标注",
+    "balanced": "标准净化",
+    "strict": "严格纯净",
+}
+VALID_NOISE_FILTER_MODES = tuple(NOISE_FILTER_LABELS.keys())
 VALID_MONITOR_MODES = ("AUTO", "WFM", "NFM", "AM", "USB", "LSB", "CW")
 
 # Sentinel DSP & trigger constants
@@ -56,6 +63,8 @@ _BASELINE_TOL_HZ = 30_000
 _SPAN_MARGIN_RATIO = 0.10
 _CHUNK_MARGIN_RATIO = 0.12
 _FALSE_TRIGGER_WINDOW_SEC = 0.45
+_MID_AUDIT_ELAPSED_SEC = 1.5
+_PHYSICS_FILTER_COOLDOWN_SEC = 120.0
 _TELEMETRY_MAX_SAMPLES = 720_000
 _TIMELINE_MAX_POINTS = 240
 _TIMELINE_INTERVAL_SEC = 0.25
@@ -157,6 +166,8 @@ class SentinelAgent:
 
         # Mutually exclusive RF trigger strategy: "sudden" | "strong" | "all_active"
         self.strategy: str = "sudden"
+        # Orthogonal physics-based noise filter mode: "tag_only" | "balanced" | "strict"
+        self.noise_filter_mode: str = "balanced"
         self.monitor_audio: bool = True           # Play live demodulated audio when locked & recording
         self.monitor_mode: str = "AUTO"           # "AUTO" | "WFM" | "NFM" | "AM" | "USB" | "LSB" | "CW"
 
@@ -188,7 +199,8 @@ class SentinelAgent:
         self._recording_sec: float = 0.0
         self._recording_snr_db: float = 0.0
         self._events_captured_session: int = 0
-        self._cooldown: dict[int, tuple[float, int]] = {}
+        self._blocked_count_session: int = 0
+        self._cooldown: dict[int, tuple[float, int]] = {}  # freq_hz -> (expires_at_mono, tol_hz)
 
         self._stop_evt = threading.Event()
         self._skip_evt = threading.Event()
@@ -228,6 +240,19 @@ class SentinelAgent:
     def is_stopping(self) -> bool:
         return self._stop_evt.is_set()
 
+    @property
+    def session_count(self) -> int:
+        return self._events_captured_session
+
+    @property
+    def blocked_count_session(self) -> int:
+        return self._blocked_count_session
+
+    def _custom_bandplan(self) -> Any:
+        if self.settings is not None:
+            return self.settings.get_section("ui").get("custom_bandplan")
+        return None
+
     def resolve_monitor_mode(self, freq_hz: Optional[int] = None) -> str:
         with self._lock:
             mm = self.monitor_mode
@@ -248,6 +273,7 @@ class SentinelAgent:
         return {
             "watch_mode": self.watch_mode,
             "strategy": self.strategy,
+            "noise_filter_mode": self.noise_filter_mode,
             "monitor_audio": self.monitor_audio,
             "monitor_mode": self.monitor_mode,
             "bands": [dict(b) for b in self.bands],
@@ -296,6 +322,10 @@ class SentinelAgent:
                 if strat != self.strategy:
                     self._clear_baseline_locked()
                 self.strategy = str(strat)
+
+            nfm = cfg.get("noise_filter_mode")
+            if nfm in VALID_NOISE_FILTER_MODES:
+                self.noise_filter_mode = str(nfm)
 
             if persist:
                 persist_snap = self._snapshot_config_locked()
@@ -352,6 +382,8 @@ class SentinelAgent:
                 "watch_mode": self.watch_mode,
                 "strategy": self.strategy,
                 "strategy_label": self._active_strategy_summary(),
+                "noise_filter_mode": self.noise_filter_mode,
+                "noise_filter_label": NOISE_FILTER_LABELS.get(self.noise_filter_mode, self.noise_filter_mode),
                 "monitor_audio": self.monitor_audio,
                 "monitor_mode": self.monitor_mode,
                 "status_text": self._status_text,
@@ -366,6 +398,7 @@ class SentinelAgent:
                 "cooldown_sec": self.cooldown_sec,
                 "baseline_count": len(self._baseline),
                 "session_count": self._events_captured_session,
+                "blocked_count": self._blocked_count_session,
                 "bands": [dict(b) for b in self.bands],
             }
             cached_auto = dict(self._auto_stats)
@@ -384,6 +417,7 @@ class SentinelAgent:
         self,
         watch_mode: Optional[str] = None,
         strategy: Optional[str] = None,
+        noise_filter_mode: Optional[str] = None,
         monitor_audio: Optional[bool] = None,
         monitor_mode: Optional[str] = None,
         bands: Optional[list[dict[str, Any]]] = None,
@@ -398,6 +432,10 @@ class SentinelAgent:
             if strategy not in VALID_STRATEGIES:
                 raise ValueError(f"Unsupported strategy: {strategy}")
             payload["strategy"] = strategy
+        if noise_filter_mode is not None:
+            if noise_filter_mode not in VALID_NOISE_FILTER_MODES:
+                raise ValueError(f"Unsupported noise_filter_mode: {noise_filter_mode}")
+            payload["noise_filter_mode"] = noise_filter_mode
         if monitor_audio is not None:
             payload["monitor_audio"] = bool(monitor_audio)
         if monitor_mode is not None:
@@ -480,6 +518,8 @@ class SentinelAgent:
             self._skip_evt.clear()
             self._skip_and_ignore = False
             self._clear_baseline_locked()
+            self._events_captured_session = 0
+            self._blocked_count_session = 0
             self.running = True
             self._phase = "scanning"
             self._recording_sec = 0.0
@@ -529,22 +569,45 @@ class SentinelAgent:
         return int(round(freq_hz / float(step))) * step
 
     def _in_cooldown(self, freq_hz: int, tol_hz: int = _BUCKET_HZ) -> bool:
-        if self.cooldown_sec <= 0:
-            return False
         now = time.monotonic()
         f = int(freq_hz)
         tol = max(1_000, int(tol_hz))
         with self._lock:
-            for cf, (ts, ctol) in list(self._cooldown.items()):
-                if (now - ts) >= self.cooldown_sec:
+            for cf, (exp_ts, ctol) in list(self._cooldown.items()):
+                if now >= exp_ts:
                     self._cooldown.pop(cf, None)
                 elif abs(f - cf) <= max(tol, ctol):
                     return True
             return False
 
-    def _mark_cooldown(self, freq_hz: int, tol_hz: int = _BUCKET_HZ) -> None:
+    def _mark_cooldown(
+        self,
+        freq_hz: int,
+        tol_hz: int = _BUCKET_HZ,
+        duration_sec: Optional[float] = None,
+    ) -> None:
+        dur = self.cooldown_sec if duration_sec is None else float(duration_sec)
+        if dur <= 0.0:
+            return
         with self._lock:
-            self._cooldown[int(freq_hz)] = (time.monotonic(), max(1_000, int(tol_hz)))
+            self._cooldown[int(freq_hz)] = (time.monotonic() + dur, max(1_000, int(tol_hz)))
+
+    def _stage1_should_skip(
+        self,
+        wb_health: Optional[dict[str, Any]],
+        freq_hz: int,
+        tol_hz: int,
+    ) -> bool:
+        """Stage-1 wideband fast pre-screen: only skips obvious high-confidence broadband comb/shoulder EMI."""
+        if self.noise_filter_mode == "tag_only" or not wb_health:
+            return False
+        if not wb_health.get("is_obvious_interference"):
+            return False
+        self._blocked_count_session += 1
+        self._mark_cooldown(freq_hz, tol_hz=tol_hz, duration_sec=_PHYSICS_FILTER_COOLDOWN_SEC)
+        conf = int(wb_health.get("confidence", 85))
+        self._status_text = f"🛡 快筛拦截干扰 {freq_hz/1e6:.4f}M ({conf}%)"
+        return True
 
     def _update_auto_stats(self, band_key: str, label: str, stats: dict[str, float]) -> dict[str, float]:
         with self._lock:
@@ -737,12 +800,15 @@ class SentinelAgent:
         decimators: list[Any],
         actual_cap_sr: int,
         detect_window_hz: tuple[float, float] = (-7_500.0, 7_500.0),
+        band_key: str = "span",
     ) -> dict[str, Any]:
         stream_q = self.engine.start_iq_stream()
         vfo_phase = 0.0
         pwr_ema: Optional[np.ndarray] = None
         pwr_max: Optional[np.ndarray] = None
         refined_live_bw = False
+        mid_audited = False
+        mid_health_result: Optional[dict[str, Any]] = None
         start_mono = time.monotonic()
         last_active_mono = start_mono
         in_hangover = False
@@ -852,6 +918,55 @@ class SentinelAgent:
                             telemetry_buf.append(bb.copy())
                             telemetry_samples += bb.size
 
+                    # Stage-2 1.5s mid-capture physical audit (balanced / strict modes)
+                    if (
+                        confirmed_active
+                        and not mid_audited
+                        and elapsed >= _MID_AUDIT_ELAPSED_SEC
+                        and self.noise_filter_mode in ("balanced", "strict")
+                        and telemetry_buf
+                    ):
+                        mid_audited = True
+                        try:
+                            mid_iq = np.concatenate(telemetry_buf)
+                            wb_db = (
+                                (10.0 * np.log10(pwr_max + 1e-12)).astype(np.float32, copy=False)
+                                if pwr_max is not None and pwr_max.size >= 64
+                                else None
+                            )
+                            cur_mode = self.resolve_monitor_mode(freq_hz)
+                            mid_h = inspect_signal_physics(
+                                mid_iq,
+                                actual_cap_sr,
+                                freq_hz,
+                                mode=cur_mode,
+                                wideband_spec_db=wb_db,
+                                wideband_center_hz=float(freq_hz) - float(vfo_off),
+                                wideband_sr_hz=sr,
+                                sample_duration_sec=elapsed,
+                                custom_bandplan=self._custom_bandplan(),
+                            )
+                            mid_health_result = mid_h
+                            verdict = mid_h.get("verdict")
+                            conf = int(mid_h.get("confidence", 0))
+                            is_bm = band_key == "bookmarks"
+                            reject = False
+                            if self.noise_filter_mode == "balanced":
+                                if (verdict == "interference" and conf >= 80) or (
+                                    verdict == "carrier" and conf >= 80 and not is_bm
+                                ):
+                                    reject = True
+                            elif self.noise_filter_mode == "strict":
+                                if (verdict == "interference" and conf >= 72) or (
+                                    verdict == "carrier" and conf >= 75 and not is_bm
+                                ):
+                                    reject = True
+                            if reject:
+                                end_reason = "physics_filtered"
+                                break
+                        except Exception:
+                            pass
+
                     silence_for = now - last_active_mono
                     if not in_hangover:
                         self._status_text = f"🔴 {freq_hz/1e6:.4f}M +{snr_db:.1f}dB · {elapsed:.1f}s"
@@ -888,6 +1003,7 @@ class SentinelAgent:
             "power_timeline": power_timeline,
             "telemetry_buf": telemetry_buf,
             "pwr_max": pwr_max,
+            "mid_health": mid_health_result,
         }
 
     def _record_signal_until_end(
@@ -946,11 +1062,22 @@ class SentinelAgent:
             iq_filename, meta_filename, iq_path, meta_path = self._alloc_capture_paths(freq_hz)
 
             cap = self._run_capture_loop(
-                iq_path, freq_hz, sr, vfo_off, decimators, actual_cap_sr, detect_window_hz=win_hz
+                iq_path, freq_hz, sr, vfo_off, decimators, actual_cap_sr, detect_window_hz=win_hz, band_key=band_key
             )
             end_reason = cap["end_reason"]
             total_iq_samples = cap["total_iq_samples"]
             duration_sec = total_iq_samples / float(actual_cap_sr) if actual_cap_sr > 0 else 0.0
+
+            if end_reason == "physics_filtered":
+                self.store._remove_file_quietly(iq_path)
+                self._blocked_count_session += 1
+                self._mark_cooldown(freq_hz, tol_hz=eff_tol, duration_sec=_PHYSICS_FILTER_COOLDOWN_SEC)
+                mh = cap.get("mid_health") or {}
+                lbl = mh.get("label", "干扰")
+                conf = int(mh.get("confidence", 80))
+                self._status_text = f"🛡 体检弃录{lbl} {freq_hz/1e6:.4f}M ({conf}%)"
+                return
+
             self._mark_cooldown(freq_hz, tol_hz=eff_tol)
 
             if self._skip_and_ignore:
@@ -990,6 +1117,7 @@ class SentinelAgent:
                 band_key=band_key,
                 detect_window_hz=win_hz,
                 detect_bw_hz=detect_bw_hz,
+                tol_hz=eff_tol,
                 demod_mode_used=self.resolve_monitor_mode(freq_hz),
                 cap=cap,
             )
@@ -1018,6 +1146,7 @@ class SentinelAgent:
         band_key: str,
         detect_window_hz: tuple[float, float],
         detect_bw_hz: int,
+        tol_hz: int,
         demod_mode_used: str,
         cap: dict[str, Any],
     ) -> None:
@@ -1040,14 +1169,41 @@ class SentinelAgent:
         telemetry["demod_mode"] = mode_u
 
         # Full-recording Max-Hold PSD adaptive bandwidth (accurate across widest speech excursion + neighbor valleys)
+        wb_max_db: Optional[np.ndarray] = None
         if pwr_max is not None and pwr_max.size >= 64:
-            max_db = (10.0 * np.log10(pwr_max + 1e-12)).astype(np.float32, copy=False)
-            ad = estimate_adaptive_bandwidth(max_db, src_sr, vfo_off, mode_u, freq_hz=freq_hz)
+            wb_max_db = (10.0 * np.log10(pwr_max + 1e-12)).astype(np.float32, copy=False)
+            ad = estimate_adaptive_bandwidth(wb_max_db, src_sr, vfo_off, mode_u, freq_hz=freq_hz)
         elif tel_iq.size >= 512:
             max_db = compute_max_hold_psd_db(tel_iq, 4096, max_frames=32)
             ad = estimate_adaptive_bandwidth(max_db, actual_cap_sr, 0.0, mode_u, freq_hz=freq_hz)
         else:
             ad = {"signal_detected": False, "adj_limited": False}
+
+        # Final physical signal health inspection over full captured telemetry IQ
+        signal_health = inspect_signal_physics(
+            tel_iq if tel_iq.size >= 512 else None,
+            actual_cap_sr,
+            freq_hz,
+            mode=mode_u,
+            wideband_spec_db=wb_max_db,
+            wideband_center_hz=float(freq_hz) - float(vfo_off),
+            wideband_sr_hz=src_sr if wb_max_db is not None else None,
+            sample_duration_sec=duration_sec,
+            custom_bandplan=self._custom_bandplan(),
+        )
+
+        # Strict mode final gate: keep only high-confidence valid signals (never permanently blacklists)
+        if self.noise_filter_mode == "strict" and end_reason != "user_stopped":
+            if not (signal_health.get("verdict") == "valid" and int(signal_health.get("confidence", 0)) >= 65):
+                self.store._remove_file_quietly(iq_path)
+                self._blocked_count_session += 1
+                self._mark_cooldown(freq_hz, tol_hz=tol_hz, duration_sec=_PHYSICS_FILTER_COOLDOWN_SEC)
+                lbl = signal_health.get("label", "非有效信号")
+                conf = int(signal_health.get("confidence", 0))
+                self._status_text = f"🛡 严格纯净弃录 {freq_hz/1e6:.4f}M ({lbl} {conf}%)"
+                return
+
+        telemetry["signal_health"] = signal_health
         auto_bw_hz = (
             int(ad["bandwidth_hz"])
             if ad.get("signal_detected")
@@ -1292,6 +1448,12 @@ class SentinelAgent:
                 self._pending_sudden.pop(b, None)
             sig_lo, sig_hi, sig_sep, _ = _band_channel_profile(f_hz)
             sig_tol = max(sig_sep, int(round(sig_sep * 1.2)))
+            if self.noise_filter_mode != "tag_only":
+                wb_h = inspect_wideband_candidate(
+                    spec, center, sr, f_hz, mode=self.monitor_mode, custom_bandplan=self._custom_bandplan()
+                )
+                if self._stage1_should_skip(wb_h, f_hz, sig_tol):
+                    continue
             self._record_signal_until_end(
                 f_hz,
                 use_current_span=True,
@@ -1362,6 +1524,17 @@ class SentinelAgent:
 
             ok, tag = self._should_trigger_candidate(f_hz, peak_db, snr, rf_stats, "bookmarks", tol_hz=bm_tol)
             if ok:
+                if self.noise_filter_mode != "tag_only":
+                    wb_h = inspect_wideband_candidate(
+                        spec,
+                        center_hz,
+                        self.engine.demod.sample_rate_hz,
+                        f_hz,
+                        mode=bm.get("mode") or self.monitor_mode,
+                        custom_bandplan=self._custom_bandplan(),
+                    )
+                    if self._stage1_should_skip(wb_h, f_hz, bm_tol):
+                        continue
                 self._record_signal_until_end(
                     f_hz,
                     use_current_span=False,
@@ -1419,6 +1592,7 @@ class SentinelAgent:
                 step_hz=b_step,
                 snr_scale=0.60 if learning else 1.0,
                 restore_prev=False,
+                inspect_candidates=(not learning and self.noise_filter_mode != "tag_only"),
             )
             rf_stats = self._update_auto_stats(band_id, label, band_rf)
 
@@ -1456,6 +1630,8 @@ class SentinelAgent:
                 st_freq = int(st["freq_hz"])
                 sig_lo, sig_hi, sig_sep, _ = _band_channel_profile(st_freq)
                 sig_tol = max(sig_sep, int(round(b_step * 0.85)))
+                if self._stage1_should_skip(st.get("wb_health"), st_freq, sig_tol):
+                    continue
                 self._record_signal_until_end(
                     st_freq,
                     use_current_span=False,

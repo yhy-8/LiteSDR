@@ -2,6 +2,14 @@
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Optional local environment override (gitignored, e.g. LITESDR_PYTHON=/path/to/python)
+if [[ -f "$DIR/.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$DIR/.env"
+  set +a
+fi
+
 # Normalize Clash socks:// proxy so HuggingFace/httpx downloads work cleanly
 # When HTTP(S)_PROXY is already set, prefer it over socks:// (avoids missing socksio)
 if [[ -n "${HTTPS_PROXY:-}${https_proxy:-}" ]]; then

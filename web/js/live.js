@@ -6,7 +6,9 @@
  * - Collapsible bottom drawers (Bands, Bookmarks, Pre-Record config) & Band Scanner modal
  */
 
-import { escapeHtml, fmtCompactHz, fmtMediaTime, parseHzInput } from "./format.js";
+import {
+  buildSignalHealthTipHtml, escapeHtml, fmtCompactHz, fmtMediaTime, formatSignalHealthBadge, parseHzInput,
+} from "./format.js";
 import {
   adaptiveStepDelta, attachBrightnessPair, attachSteppableHzInput, attachSteppableNumInput,
   attachSteppableZoomInput, bindModal, iqBandwidthStepDelta,
@@ -21,6 +23,21 @@ import { reconnectDevice } from "./topbar.js";
 const DIGIT_POWERS = [1e9, 1e8, 1e7, 1e6, 1e5, 1e4, 1e3, 1e2, 1e1, 1];
 const WF_MAX_ROWS = 480;
 const SPEC_RATIO = 0.36;
+const BANDPLAN_BAR_H = 16;
+
+const CATEGORY_RGB = {
+  broadcast: "245, 158, 11",
+  air: "56, 189, 248",
+  amateur: "34, 197, 94",
+  maritime: "6, 182, 212",
+  sat: "167, 139, 250",
+  public: "236, 72, 153",
+  ism: "20, 184, 166",
+  land: "100, 116, 139",
+  cellular: "249, 115, 22",
+  time: "234, 179, 8",
+  custom: "232, 121, 249",
+};
 
 const wfHistory = [];
 let wrap, specCanvas, wfCanvas, sCtx, wCtx;
@@ -37,6 +54,59 @@ let dragStartCenter = 0, dragStartViewCenter = 0, dragStartTuned = 0;
 let suppressCtxUntil = 0;
 let panInFlight = false, panQueued = null, lastPanSentMs = 0;
 let recCfgInFlight = false;
+let liveHealthHovered = false, lastHealthTipRenderMs = 0;
+
+function lookupBandplanAt(freqHz) {
+  const segs = state.bandplan;
+  if (!Array.isArray(segs) || !segs.length) return null;
+  let best = null, bestSpan = Infinity;
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    if (freqHz >= s.start_hz && freqHz <= s.end_hz) {
+      const span = s.end_hz - s.start_hz;
+      if (s.custom && (!best || !best.custom || span < bestSpan)) {
+        best = s; bestSpan = span;
+      } else if (!best || (!best.custom && span < bestSpan)) {
+        best = s; bestSpan = span;
+      }
+    }
+  }
+  return best;
+}
+
+function fmtBandplanHoverTag(seg, includeNote = false) {
+  if (!seg) return "";
+  const parts = [seg.label];
+  if (seg.mode) parts.push(seg.mode);
+  if (seg.step_hz > 0) parts.push(`${fmtCompactHz(seg.step_hz)}栅格`);
+  let out = ` · [${parts.join(" · ")}]`;
+  if (includeNote && seg.note) out += ` (${seg.note})`;
+  return out;
+}
+
+export function updateLiveSignalHealth(health, forceTip = false) {
+  state.signalHealth = health || null;
+  const wrapEl = $("liveHealthWrap");
+  const badgeEl = $("liveHealthBadge");
+  const tipEl = $("liveHealthTip");
+  if (!wrapEl || !badgeEl || !tipEl) return;
+
+  const show = state.device_connected && !isSentinelActive() && !!health && !!health.verdict;
+  wrapEl.style.display = show ? "inline-flex" : "none";
+  if (!show) return;
+
+  const info = formatSignalHealthBadge(health);
+  if (!info) return;
+  badgeEl.className = `health-badge ${info.tone}`;
+  badgeEl.textContent = `● ${info.text}`;
+
+  const now = performance.now();
+  // Throttle detailed tooltip text refresh to ~1.2 Hz while hovered so metrics remain calm & readable
+  if (forceTip || !liveHealthHovered || (now - lastHealthTipRenderMs >= 850)) {
+    tipEl.innerHTML = buildSignalHealthTipHtml(health);
+    lastHealthTipRenderMs = now;
+  }
+}
 
 export function isLiveDragging() {
   return dragging && dragMoved;
@@ -166,6 +236,11 @@ export function applyLiveUiSettings(ui, force = false) {
   if (ui.scan_end !== undefined) $("scanEnd").value = String(ui.scan_end);
   if (ui.scan_step_khz !== undefined) $("scanStep").value = String(ui.scan_step_khz);
   if (ui.scan_snr !== undefined) $("scanSnr").value = String(ui.scan_snr);
+  if (ui.bandplan_enabled !== undefined) {
+    state.bandplanEnabled = !!ui.bandplan_enabled;
+    const btnBp = $("btnBandplan");
+    if (btnBp) btnBp.classList.toggle("active", state.bandplanEnabled);
+  }
   if (typeof ui.db_view_min === "number" && typeof ui.db_view_max === "number") {
     state.dbViewMin = ui.db_view_min;
     state.dbViewMax = ui.db_view_max;
@@ -175,6 +250,7 @@ export function applyLiveUiSettings(ui, force = false) {
   } else if (force) {
     state.autoRangedOnce = false;
   }
+  if (state.latestSpecU8) drawSpectrumOverlay();
 }
 
 function renderRecIqModeUI(isFullBw, iqBwHz) {
@@ -263,6 +339,10 @@ export function updateOperatingModeUI() {
 
   $("tabSentinel").classList.toggle("sentinel-live", sRun);
   $("tabSentinel").textContent = sRun ? (isRec ? "🔴 正在录制IQ" : "🛡️ 巡逻监听中") : "🛡️ 循环监听";
+  if (offline || sRun) {
+    const hw = $("liveHealthWrap");
+    if (hw) hw.style.display = "none";
+  }
 }
 
 export function updateSMeter() {
@@ -402,6 +482,66 @@ function shiftWaterfallHorizontally() {
   wCtx.drawImage(wfShiftBuf, 0, wfY, cw, wfH, dx, wfY, cw, wfH);
 }
 
+function drawBandplanBar(leftF, rightF) {
+  const segs = state.bandplan;
+  if (!state.bandplanEnabled || !Array.isArray(segs) || !segs.length) return 0;
+
+  sCtx.fillStyle = "rgba(10, 15, 22, 0.92)";
+  sCtx.fillRect(0, 0, cw, BANDPLAN_BAR_H);
+
+  sCtx.save();
+  sCtx.font = "600 10px " + getMonoFont(10).replace(/^10px\s*/, "");
+  sCtx.textBaseline = "middle";
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg.end_hz <= leftF || seg.start_hz >= rightF) continue;
+    const x1 = Math.max(0, freqToX(seg.start_hz));
+    const x2 = Math.min(cw, freqToX(seg.end_hz));
+    const w = x2 - x1;
+    if (w < 1) continue;
+
+    const rgb = CATEGORY_RGB[seg.category] || CATEGORY_RGB.land;
+    sCtx.fillStyle = `rgba(${rgb}, ${seg.custom ? 0.28 : 0.17})`;
+    sCtx.fillRect(x1, 0, w, BANDPLAN_BAR_H - 1);
+
+    // Crisp 2px top semantic accent line
+    sCtx.fillStyle = `rgba(${rgb}, 0.78)`;
+    sCtx.fillRect(x1, 0, w, 2);
+
+    // Subtle vertical divider at segment edge
+    if (x1 > 0.5) {
+      sCtx.fillStyle = "rgba(148, 163, 184, 0.22)";
+      sCtx.fillRect(Math.round(x1), 0, 1, BANDPLAN_BAR_H);
+    }
+
+    // Adaptive anti-overlap: only draw Chinese short label when width >= 44px
+    if (w >= 44) {
+      const txt = seg.short || seg.label || "";
+      if (txt) {
+        sCtx.save();
+        sCtx.beginPath();
+        sCtx.rect(x1 + 3, 1, w - 6, BANDPLAN_BAR_H - 2);
+        sCtx.clip();
+        sCtx.fillStyle = `rgba(${rgb}, 0.95)`;
+        const tw = sCtx.measureText(txt).width;
+        const tx = x1 + Math.max(4, (w - tw) * 0.5);
+        sCtx.fillText(txt, tx, BANDPLAN_BAR_H * 0.5 + 0.5);
+        sCtx.restore();
+      }
+    }
+  }
+  sCtx.restore();
+
+  // Bottom hairline separator under bandplan bar
+  sCtx.strokeStyle = "rgba(148, 163, 184, 0.16)";
+  sCtx.lineWidth = 1;
+  sCtx.beginPath();
+  sCtx.moveTo(0, BANDPLAN_BAR_H - 0.5);
+  sCtx.lineTo(cw, BANDPLAN_BAR_H - 0.5);
+  sCtx.stroke();
+  return BANDPLAN_BAR_H;
+}
+
 function drawSpectrumOverlay() {
   if (!sCtx) return;
   const dMin = state.dbViewMin, dMax = Math.max(dMin + 10, state.dbViewMax), dSpan = dMax - dMin;
@@ -409,12 +549,18 @@ function drawSpectrumOverlay() {
 
   sCtx.clearRect(0, 0, cw, ch);
   sCtx.fillStyle = "#080c12"; sCtx.fillRect(0, 0, cw, specH);
+
+  const topPad = drawBandplanBar(leftF, rightF);
+  const plotBottom = specH - 18;
+  const plotTop = topPad + 4;
+  const plotH = Math.max(24, plotBottom - plotTop);
+
   sCtx.strokeStyle = "rgba(148, 163, 184, 0.12)"; sCtx.lineWidth = 1;
   sCtx.font = getMonoFont(10);
   sCtx.fillStyle = "#64748b";
   for (let db = Math.ceil(dMin / 15) * 15; db <= dMax; db += 15) {
-    const y = specH - ((db - dMin) / dSpan) * (specH - 22) - 18;
-    if (y < 6 || y > specH - 16) continue;
+    const y = plotBottom - ((db - dMin) / dSpan) * plotH;
+    if (y < plotTop + 4 || y > specH - 16) continue;
     sCtx.beginPath(); sCtx.moveTo(0, y); sCtx.lineTo(cw, y); sCtx.stroke();
     sCtx.fillText(`${db}`, 4, y - 2);
   }
@@ -423,7 +569,7 @@ function drawSpectrumOverlay() {
   const dec = tickStep < 10000 ? 4 : (tickStep < 100000 ? 3 : 2);
   for (let f = Math.ceil(leftF / tickStep) * tickStep; f <= rightF; f += tickStep) {
     const x = freqToX(f);
-    sCtx.beginPath(); sCtx.moveTo(x, 0); sCtx.lineTo(x, specH - 15); sCtx.stroke();
+    sCtx.beginPath(); sCtx.moveTo(x, topPad); sCtx.lineTo(x, specH - 15); sCtx.stroke();
     const lbl = (f / 1e6).toFixed(dec);
     sCtx.fillText(lbl, x - lbl.length * 3.1, specH - 4);
   }
@@ -431,25 +577,24 @@ function drawSpectrumOverlay() {
   const vfoX = freqToX(state.tuned_hz);
   const [bwL, bwR] = getPassbandEdges(state.tuned_hz, state.bandwidth_hz, state.mode);
   const x1 = freqToX(bwL), x2 = freqToX(bwR), bwW = Math.max(2, x2 - x1);
-  sCtx.fillStyle = "rgba(56, 189, 248, 0.14)"; sCtx.fillRect(x1, 0, bwW, specH - 15);
+  sCtx.fillStyle = "rgba(56, 189, 248, 0.14)"; sCtx.fillRect(x1, topPad, bwW, specH - 15 - topPad);
   sCtx.fillStyle = "rgba(56, 189, 248, 0.06)"; sCtx.fillRect(x1, wfY, bwW, wfH);
   sCtx.strokeStyle = "rgba(56, 189, 248, 0.35)"; sCtx.lineWidth = 1;
-  sCtx.beginPath(); sCtx.moveTo(x1, 0); sCtx.lineTo(x1, ch); sCtx.moveTo(x2, 0); sCtx.lineTo(x2, ch); sCtx.stroke();
+  sCtx.beginPath(); sCtx.moveTo(x1, topPad); sCtx.lineTo(x1, ch); sCtx.moveTo(x2, topPad); sCtx.lineTo(x2, ch); sCtx.stroke();
 
   if (state.latestSpecU8) {
-    const plotH = specH - 22;
-    const grad = sCtx.createLinearGradient(0, 0, 0, specH - 16);
+    const grad = sCtx.createLinearGradient(0, plotTop, 0, specH - 16);
     grad.addColorStop(0, "rgba(56, 189, 248, 0.45)"); grad.addColorStop(1, "rgba(56, 189, 248, 0.02)");
     const rowObj = getLatestSpecRow();
     sCtx.beginPath();
     for (let x = 0; x < cw; x++) {
       const db = sampleRowDbAtPixel(rowObj, leftF, viewSpanHz, x, cw);
       const norm = Math.max(0, Math.min(1, ((db === null ? dMin : db) - dMin) / dSpan));
-      const y = (specH - 18) - norm * plotH;
+      const y = plotBottom - norm * plotH;
       if (x === 0) sCtx.moveTo(x, y); else sCtx.lineTo(x, y);
     }
     sCtx.strokeStyle = "#38bdf8"; sCtx.lineWidth = 1.4; sCtx.stroke();
-    sCtx.lineTo(cw, specH - 18); sCtx.lineTo(0, specH - 18); sCtx.closePath();
+    sCtx.lineTo(cw, plotBottom); sCtx.lineTo(0, plotBottom); sCtx.closePath();
     sCtx.fillStyle = grad; sCtx.fill();
   }
 
@@ -458,14 +603,14 @@ function drawSpectrumOverlay() {
 
   if (vfoX >= -2 && vfoX <= cw + 2) {
     sCtx.strokeStyle = "rgba(239, 68, 68, 0.9)"; sCtx.lineWidth = 1.4;
-    sCtx.beginPath(); sCtx.moveTo(vfoX, 0); sCtx.lineTo(vfoX, specH); sCtx.stroke();
+    sCtx.beginPath(); sCtx.moveTo(vfoX, topPad); sCtx.lineTo(vfoX, specH); sCtx.stroke();
     sCtx.strokeStyle = "rgba(239, 68, 68, 0.45)"; sCtx.lineWidth = 1;
     sCtx.beginPath(); sCtx.moveTo(vfoX, wfY); sCtx.lineTo(vfoX, ch); sCtx.stroke();
   }
 
   if (hoverX >= 0 && hoverX <= cw) {
     sCtx.strokeStyle = "rgba(255, 255, 255, 0.35)"; sCtx.lineWidth = 1; sCtx.setLineDash([4, 4]);
-    sCtx.beginPath(); sCtx.moveTo(hoverX, 0); sCtx.lineTo(hoverX, ch); sCtx.stroke(); sCtx.setLineDash([]);
+    sCtx.beginPath(); sCtx.moveTo(hoverX, topPad); sCtx.lineTo(hoverX, ch); sCtx.stroke(); sCtx.setLineDash([]);
   }
 }
 
@@ -594,8 +739,12 @@ export function applyLiveState(st, prevCenter, prevSr) {
       sec.appendChild(box); $("bandGroups").appendChild(sec);
     }
   }
+  if (Array.isArray(st.bandplan)) state.bandplan = st.bandplan;
+  if (st.bandplan_categories) state.bandplanCategories = st.bandplan_categories;
+  if (st.signal_health !== undefined) updateLiveSignalHealth(st.signal_health);
   if (st.bookmarks) renderBookmarks(st.bookmarks);
   updateSMeter();
+  if (state.latestSpecU8) drawSpectrumOverlay();
 }
 
 function initLiveDrawers() {
@@ -629,7 +778,12 @@ function initLiveWaterfallInteraction() {
         const db = sampleRowDbAtPixel(getLatestSpecRow(), state.viewCenterHz - getViewSpanHz() / 2, getViewSpanHz(), x, cw);
         if (db !== null) dbTxt = ` · ${db.toFixed(1)} dB`;
       }
-      $("hoverTip").textContent = `${(f / 1e6).toFixed(4)} MHz${dbTxt}`; $("hoverTip").style.opacity = "1";
+      const bpSeg = state.bandplanEnabled ? lookupBandplanAt(f) : null;
+      const bpTxt = bpSeg ? fmtBandplanHoverTag(bpSeg, y <= BANDPLAN_BAR_H + 4) : "";
+      const tipEl = $("hoverTip");
+      tipEl.textContent = `${(f / 1e6).toFixed(4)} MHz${dbTxt}${bpTxt}`;
+      tipEl.style.top = state.bandplanEnabled ? `${BANDPLAN_BAR_H + 6}px` : "8px";
+      tipEl.style.opacity = "1";
       if (state.paused && state.latestSpecU8) drawSpectrumOverlay();
     } else if (hoverX !== -1) {
       hoverX = -1; $("hoverTip").style.opacity = "0";
@@ -844,6 +998,27 @@ function initLiveTunerControls() {
   }
   attachBrightnessPair($("inpDbMin"), $("inpDbMax"), () => [state.dbViewMin, state.dbViewMax], commitLiveBrightness);
   $("btnAutoRange").onclick = () => autoRangeSpec(true, true);
+
+  const btnBp = $("btnBandplan");
+  if (btnBp) {
+    btnBp.onclick = () => {
+      state.bandplanEnabled = !state.bandplanEnabled;
+      btnBp.classList.toggle("active", state.bandplanEnabled);
+      if (state.latestSpecU8) drawSpectrumOverlay();
+      saveUiSettings({ bandplan_enabled: state.bandplanEnabled });
+    };
+  }
+
+  const healthWrap = $("liveHealthWrap");
+  if (healthWrap) {
+    healthWrap.addEventListener("mouseenter", () => {
+      liveHealthHovered = true;
+      if (state.signalHealth) updateLiveSignalHealth(state.signalHealth, true);
+    });
+    healthWrap.addEventListener("mouseleave", () => {
+      liveHealthHovered = false;
+    });
+  }
 
   let sqlSaveTimer = null;
   function commitSquelchVal(val) {

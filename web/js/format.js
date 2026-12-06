@@ -99,3 +99,105 @@ export function buildAudioDownloadHtml(res) {
   const dlUrl = `${rawUrl}${sep}download=1&filename=${encodeURIComponent(dlName)}`;
   return `<a class="audio-dl-btn" href="${escapeHtml(dlUrl)}" download="${escapeHtml(dlName)}" title="下载当前解调音频 (${escapeHtml(dlName)})" aria-label="下载当前解调音频">${ICON_DL_ARROW}</a>`;
 }
+
+export function formatSignalHealthBadge(h) {
+  if (!h || !h.verdict) return null;
+  const tone = h.tone || "muted";
+  const label = h.label || "无信号";
+  const sub = String(h.sub_label || "").trim().replace(/\s+/g, "");
+  const conf = Number(h.confidence);
+  if (h.verdict === "noise_floor" || !Number.isFinite(conf)) {
+    return { tone, text: label };
+  }
+  const pct = `${Math.round(conf)}%`;
+  if (h.verdict === "valid" && sub) {
+    return { tone, text: `有效·${sub} ${pct}` };
+  }
+  if (h.verdict === "interference" && sub) {
+    return { tone, text: `干扰·${sub} ${pct}` };
+  }
+  return { tone, text: `${label} ${pct}` };
+}
+
+export function buildSignalHealthTipHtml(h) {
+  if (!h || !h.verdict) {
+    return `<div class="htip-head">物理体检初始化中...</div>`;
+  }
+  const sub = h.sub_label ? `（${escapeHtml(h.sub_label)}）` : "";
+  const confStr = (h.verdict === "noise_floor" || h.confidence === undefined)
+    ? ""
+    : ` · 可信度 ${Math.round(Number(h.confidence))}%`;
+  const tone = escapeHtml(h.tone || "muted");
+  const head = `<div class="htip-head"><span class="htip-dot ${tone}"></span><b>判定：${escapeHtml(h.label || h.verdict)}${sub}</b><span class="htip-conf">${confStr}</span></div>`;
+
+  const reasons = Array.isArray(h.reasons) ? h.reasons : [];
+  const rows = reasons.map((r) => {
+    const sign = r && r.sign;
+    const cls = sign === "+" ? "pos" : (sign === "-" ? "neg" : "info");
+    const sym = sign === "+" ? "✓" : (sign === "-" ? "✕" : "•");
+    return `<div class="htip-row ${cls}"><span class="htip-sym">${sym}</span><span>${escapeHtml((r && r.text) || "")}</span></div>`;
+  }).join("");
+
+  const m = h.metrics || {};
+  const chips = [];
+  if (m.snr_db !== undefined) chips.push(`SNR +${Number(m.snr_db).toFixed(1)}dB`);
+  if (m.core_to_shoulder_db !== undefined && h.verdict !== "noise_floor") {
+    chips.push(`主核/肩部 +${Number(m.core_to_shoulder_db).toFixed(1)}dB`);
+  }
+  if (m.shoulder_spur_count !== undefined && h.verdict !== "noise_floor") {
+    chips.push(`旁瓣毛刺 ${m.shoulder_spur_count}`);
+  }
+  if (m.comb_order > 0) chips.push(`梳状 ${m.comb_order}阶`);
+  const foot = chips.length
+    ? `<div class="htip-foot">${escapeHtml(chips.join(" · "))}</div>`
+    : "";
+
+  return `${head}<div class="htip-body">${rows || '<div class="htip-row info"><span class="htip-sym">•</span><span>等待更多射频特征样本</span></div>'}</div>${foot}`;
+}
+
+let _floatingTipEl = null;
+function _ensureFloatingTip() {
+  if (!_floatingTipEl) {
+    _floatingTipEl = document.createElement("div");
+    _floatingTipEl.id = "floatingHealthTip";
+    _floatingTipEl.className = "floating-health-tip";
+    document.body.appendChild(_floatingTipEl);
+  }
+  return _floatingTipEl;
+}
+
+export function showFloatingHealthTip(anchorEl, health) {
+  if (!anchorEl || !health) return;
+  const tip = _ensureFloatingTip();
+  tip.innerHTML = buildSignalHealthTipHtml(health);
+  tip.style.display = "block";
+  tip.style.visibility = "hidden";
+  const ar = anchorEl.getBoundingClientRect();
+  const tr = tip.getBoundingClientRect();
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const pad = 10;
+
+  // Prefer opening below anchor; flip above if insufficient space below
+  let top = ar.bottom + 8;
+  if (top + tr.height > vh - pad && ar.top - 8 - tr.height >= pad) {
+    top = ar.top - tr.height - 8;
+  } else {
+    top = Math.max(pad, Math.min(vh - tr.height - pad, top));
+  }
+  // Align left with anchor, shifting left if overflowing right viewport edge
+  let left = ar.left;
+  if (left + tr.width > vw - pad) {
+    left = Math.max(pad, ar.right - tr.width);
+  }
+  left = Math.max(pad, Math.min(vw - tr.width - pad, left));
+
+  tip.style.top = `${Math.round(top)}px`;
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.visibility = "visible";
+}
+
+export function hideFloatingHealthTip() {
+  if (_floatingTipEl) {
+    _floatingTipEl.style.display = "none";
+  }
+}

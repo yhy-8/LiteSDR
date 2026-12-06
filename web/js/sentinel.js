@@ -8,12 +8,13 @@
 
 import { syncAudioRouting } from "./audio.js";
 import {
-  ICON_DL_ARROW, ICON_VOL_OFF, ICON_VOL_ON, buildAudioAiTipHtml, buildAudioDownloadHtml, escapeHtml, fmtCompactHz, parseHzInput,
+  ICON_DL_ARROW, ICON_VOL_OFF, ICON_VOL_ON, buildAudioAiTipHtml, buildAudioDownloadHtml, escapeHtml,
+  fmtCompactHz, formatSignalHealthBadge, hideFloatingHealthTip, parseHzInput, showFloatingHealthTip,
 } from "./format.js";
 import { attachSteppableNumInput } from "./inputs.js";
 import { getMonoFont, sampleRowDbAtPixel } from "./spectrum.js";
 import {
-  $, STRATEGY_HINTS, api, appHooks, getAiDenoisePayload, isSentinelActive, state, toast,
+  $, NOISE_FILTER_HINTS, STRATEGY_HINTS, api, appHooks, getAiDenoisePayload, isSentinelActive, state, toast,
 } from "./state.js";
 import { handleAiActionError } from "./topbar.js";
 
@@ -126,7 +127,10 @@ export function applySentinelStreamStatus(f) {
   if (f.sentinel_text) {
     syncStatusPillAndSkip(f.sentinel_text, f.sentinel_phase === "recording");
   }
-  if (state.activePage === "sentinel") updateSentinelFoldSummaries();
+  if (state.activePage === "sentinel") {
+    renderSentinelSessionStats(state.sentinel);
+    updateSentinelFoldSummaries();
+  }
 }
 
 function switchSentSubTab(which) {
@@ -254,6 +258,25 @@ function updateStrategyUI(strat) {
   $("btnResetBaseline").style.display = key === "sudden" ? "" : "none";
 }
 
+function updateNoiseFilterUI(mode) {
+  const key = NOISE_FILTER_HINTS[mode] ? mode : "balanced";
+  const hint = $("sentNoiseFilterHint");
+  if (hint) hint.textContent = NOISE_FILTER_HINTS[key];
+}
+
+function renderSentinelSessionStats(s) {
+  const el = $("sentSessionStats");
+  if (!el) return;
+  const cap = Number(s?.session_count || 0);
+  const blk = Number(s?.blocked_count || 0);
+  if (!s?.running && cap === 0 && blk === 0) {
+    el.textContent = "";
+    return;
+  }
+  el.textContent = blk > 0 ? `已录 ${cap} · 拦截 ${blk}` : `本次已录 ${cap}`;
+  el.title = `本次循环监听已捕获归档 ${cap} 条，物理体检拦截干扰/死载波 ${blk} 次`;
+}
+
 function renderSentinelLiveBwAndMode(s) {
   const monMode = (s?.monitor_mode || "AUTO").toUpperCase();
   const isRec = !!(s?.running && s?.phase === "recording");
@@ -296,9 +319,11 @@ function fmtShortBw(hz) {
 function updateSentinelFoldSummaries() {
   const modeMap = { patrol: "巡逻", monitor_span: "守候视宽", bookmarks: "收藏轮询" };
   const stratMap = { sudden: "突发", strong: "强信号", all_active: "全捕捉" };
+  const nfMap = { tag_only: "仅标注", balanced: "标准净化", strict: "严格纯净" };
   const wm = $("sentMode").value || "patrol";
   const st = $("sentStrategy").value || "sudden";
-  $("foldMetaStrategy").textContent = `${modeMap[wm] || wm} · ${stratMap[st] || st}`;
+  const nf = ($("sentNoiseFilter") && $("sentNoiseFilter").value) || "balanced";
+  $("foldMetaStrategy").textContent = `${modeMap[wm] || wm} · ${stratMap[st] || st} · ${nfMap[nf] || nf}`;
 
   const hang = Number($("sentHangover").value) || 2.5;
   const maxR = Number($("sentMaxRec").value) || 60;
@@ -335,6 +360,7 @@ export function renderSentinelState(s, forceFormSync = false) {
   $("btnSentinelToggle").classList.toggle("danger", !!s.running);
   $("btnSentinelToggle").classList.toggle("active", !s.running);
   $("sentBaseCount").textContent = String(s.baseline_count ?? 0);
+  renderSentinelSessionStats(s);
   renderAutoAnalysis(s.auto_analysis);
   updateSentinelMonitorAudioUI(s);
 
@@ -344,6 +370,9 @@ export function renderSentinelState(s, forceFormSync = false) {
     const strat = STRATEGY_HINTS[s.strategy] ? s.strategy : "sudden";
     $("sentStrategy").value = strat;
     updateStrategyUI(strat);
+    const nfm = NOISE_FILTER_HINTS[s.noise_filter_mode] ? s.noise_filter_mode : "balanced";
+    if ($("sentNoiseFilter")) $("sentNoiseFilter").value = nfm;
+    updateNoiseFilterUI(nfm);
     $("sentMode").value = s.watch_mode || "patrol";
     if (document.activeElement !== $("sentHangover")) $("sentHangover").value = String(s.hangover_sec ?? 2.5);
     if (document.activeElement !== $("sentMaxRec")) $("sentMaxRec").value = String(s.max_record_sec ?? 60);
@@ -365,6 +394,7 @@ function collectSentinelConfig() {
   return {
     watch_mode: $("sentMode").value,
     strategy: $("sentStrategy").value,
+    noise_filter_mode: ($("sentNoiseFilter") && $("sentNoiseFilter").value) || "balanced",
     monitor_audio: $("btnSentAudioToggle").classList.contains("active"),
     monitor_mode: activeModeBtn ? activeModeBtn.dataset.smode : "AUTO",
     hangover_sec: Number($("sentHangover").value) || 2.5,
@@ -399,6 +429,11 @@ function createSentinelEventCard(ev) {
   card.className = "ev-card";
   card.dataset.evId = String(ev.id);
   const tel = ev.telemetry || {};
+  const health = tel.signal_health || null;
+  const hInfo = formatSignalHealthBadge(health);
+  const healthBadgeHtml = hInfo
+    ? `<span class="health-badge ${escapeHtml(hInfo.tone)}" data-health-badge="1" style="cursor:help;">● ${escapeHtml(hInfo.text)}</span>`
+    : "";
   const trigTag = tel.trigger_strategy ? `<span class="tag purple">${escapeHtml(tel.trigger_strategy)}</span>` : "";
   const initAudioHtml = renderPreviewAudioHtml(ev.preview, false);
   card.innerHTML = `
@@ -407,6 +442,7 @@ function createSentinelEventCard(ev) {
         <span style="font-family:var(--mono);color:var(--amber);font-weight:700;">${(ev.freq_hz / 1e6).toFixed(4)} MHz</span>
         <span class="tag ok">${ev.duration_sec}s</span>
         <span class="tag">+${ev.snr_db} dB / 峰 ${ev.peak_db} dB</span>
+        ${healthBadgeHtml}
         ${trigTag}
         <span class="tag ${ev.end_reason === "auto_noise" ? "auto" : "warn"}">${escapeHtml(ev.end_reason_label)}</span>
       </div>
@@ -431,6 +467,15 @@ function createSentinelEventCard(ev) {
       ${ev.meta_url ? `<a class="dl-link" href="${ev.meta_url}" download>${ICON_DL_ARROW}.sigmf-meta</a>` : ""}
     </div>
   `;
+  const healthEl = card.querySelector("[data-health-badge]");
+  if (healthEl && health) {
+    healthEl.addEventListener("mouseenter", () => showFloatingHealthTip(healthEl, health));
+    healthEl.addEventListener("mouseleave", () => hideFloatingHealthTip());
+    healthEl.addEventListener("click", (evClick) => {
+      evClick.stopPropagation();
+      showFloatingHealthTip(healthEl, health);
+    });
+  }
   const pmodeSel = card.querySelector("[data-pmode]");
   const defaultMode = ev.preview?.mode || tel.demod_mode;
   if (defaultMode && [...pmodeSel.options].some((o) => o.value === defaultMode)) {
@@ -524,6 +569,9 @@ export function syncSentinelLiveBadges() {
 
 function initSentinelConfigControls() {
   $("sentStrategy").onchange = (e) => { updateStrategyUI(e.target.value); schedulePushSentinelConfig(); };
+  if ($("sentNoiseFilter")) {
+    $("sentNoiseFilter").onchange = (e) => { updateNoiseFilterUI(e.target.value); schedulePushSentinelConfig(); };
+  }
   $("sentMode").onchange = schedulePushSentinelConfig;
   attachSteppableNumInput($("sentHangover"), { min: 0.5, max: 30, step: 0.5, fineStep: 0.1, decimals: 1, onCommit: schedulePushSentinelConfig });
   attachSteppableNumInput($("sentMaxRec"), { min: 5, max: 600, step: 5, fineStep: 1, onCommit: schedulePushSentinelConfig });
@@ -640,4 +688,7 @@ export function initSentinel() {
   initSentinelConfigControls();
   initSentinelMonitorControls();
   initSentinelActions();
+  const archView = $("sentArchiveView");
+  if (archView) archView.addEventListener("scroll", hideFloatingHealthTip, { passive: true });
+  document.addEventListener("click", hideFloatingHealthTip);
 }

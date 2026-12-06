@@ -35,6 +35,7 @@ _STATIC_CONTENT_TYPES = {
 _SENTINEL_CFG_KEYS = (
     "watch_mode",
     "strategy",
+    "noise_filter_mode",
     "monitor_audio",
     "monitor_mode",
     "bands",
@@ -499,6 +500,7 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
             self.engine.sentinel.configure(
                 watch_mode=body.get("watch_mode"),
                 strategy=body.get("strategy"),
+                noise_filter_mode=body.get("noise_filter_mode"),
                 monitor_audio=body.get("monitor_audio"),
                 monitor_mode=body.get("monitor_mode"),
                 bands=body.get("bands"),

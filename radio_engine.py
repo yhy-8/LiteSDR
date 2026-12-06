@@ -18,6 +18,7 @@ import numpy as np
 
 from audio_out import AudioOutput, WavRecorder
 from band_scanner import compute_max_hold_psd_db, estimate_adaptive_bandwidth, sweep_rf_band
+from bandplan import BANDPLAN_CATEGORIES, get_bandplan_segments
 from bookmarks import BAND_PRESETS, BookmarkStore
 from dsp import MODE_SPECS, MODES, Demodulator, SpectrumAnalyzer
 from gpu_ai import AIModelUnavailableError, DENOISE_PROFILES, GPUNeuralEngine
@@ -26,6 +27,7 @@ from sdr_device import BaseSDRDevice, DeviceInfo, SDRDeviceError, open_sdr
 from sentinel import SentinelAgent
 from session_recorder import SessionRecorder
 from settings_store import SettingsStore, get_default_settings
+from signal_inspector import LiveSignalHealthTracker
 
 FFT_SIZE = 4096
 DB_MIN = WF_DB_MIN
@@ -46,7 +48,7 @@ SWEEP_FRAME_INTERVAL = 0.035
 
 _VALID_WEB_PAGES = ("live", "sentinel", "replay")
 _ALLOWED_UI_SETTINGS = frozenset(
-    {"db_view_min", "db_view_max", "scan_start", "scan_end", "scan_step_khz", "scan_snr"}
+    {"db_view_min", "db_view_max", "scan_start", "scan_end", "scan_step_khz", "scan_snr", "bandplan_enabled"}
 )
 
 
@@ -160,6 +162,12 @@ class RadioEngine:
         self._audio_in_q: queue.Queue[Optional[tuple[np.ndarray, bool, float, str, bool]]] = queue.Queue(maxsize=64)
         self._audio_worker: Optional[threading.Thread] = None
 
+        # Low-rate (~3 Hz) physical signal health telemetry worker (zero impact on 45ms RX/FFT loop)
+        self._health_lock = threading.Lock()
+        self._health_tracker = LiveSignalHealthTracker(window_sec=0.72)
+        self._latest_health: Optional[dict[str, Any]] = None
+        self._health_worker: Optional[threading.Thread] = None
+
         self._initial_sr = init_sr
         self._initial_freq = init_freq
         self._initial_gain_db = hw_cfg.get("gain_db")
@@ -243,6 +251,9 @@ class RadioEngine:
         if self._audio_worker is None or not self._audio_worker.is_alive():
             self._audio_worker = threading.Thread(target=self._audio_worker_loop, name="sdr-gpu-audio", daemon=True)
             self._audio_worker.start()
+        if self._health_worker is None or not self._health_worker.is_alive():
+            self._health_worker = threading.Thread(target=self._health_worker_loop, name="sdr-signal-health", daemon=True)
+            self._health_worker.start()
         if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(target=self._rx_loop, name="sdr-rx", daemon=True)
             self._thread.start()
@@ -348,6 +359,9 @@ class RadioEngine:
         if self._audio_worker is not None:
             self._audio_worker.join(timeout=2.0)
             self._audio_worker = None
+        if self._health_worker is not None:
+            self._health_worker.join(timeout=1.5)
+            self._health_worker = None
         self.recorder.stop()
         self.audio.stop()
         with self._hw_lock, self._state_lock:
@@ -471,6 +485,46 @@ class RadioEngine:
                     self._emit_audio_slice(heard_audio, is_sentinel, audible)
             except Exception as exc:
                 self._error = f"音频处理异常: {exc}"
+
+    def _reset_health_tracker(self) -> None:
+        with self._health_lock:
+            self._health_tracker.reset()
+            self._latest_health = None
+
+    def _health_worker_loop(self) -> None:
+        """Low-rate (~3 Hz) physical signal health evaluator decoupled from USB RX & FFT streaming."""
+        while self._running:
+            time.sleep(0.32)
+            if not self._running:
+                break
+            if self.sdr is None or self._scanning or self.sentinel.running:
+                if self._latest_health is not None:
+                    self._reset_health_tracker()
+                continue
+            if self._paused:
+                continue
+            with self._state_lock:
+                if self.sdr is None or self._last_spectrum_db is None or self._last_spectrum_db.size < 64:
+                    continue
+                spec_copy = self._last_spectrum_db.copy()
+                center_hz = int(self.sdr.center_freq_hz)
+                sr_hz = int(self.demod.sample_rate_hz)
+                tuned_hz = int(self.tuned_freq_hz)
+                mode = str(self.demod.mode)
+            try:
+                custom_bp = self.settings.get_section("ui").get("custom_bandplan")
+                with self._health_lock:
+                    res = self._health_tracker.evaluate(
+                        wideband_spec_db=spec_copy,
+                        center_hz=center_hz,
+                        sample_rate_hz=sr_hz,
+                        tuned_hz=tuned_hz,
+                        mode=mode,
+                        custom_bandplan=custom_bp,
+                    )
+                    self._latest_health = res
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Sentinel Mutual Exclusion & Live IQ Streaming Hooks
@@ -623,6 +677,9 @@ class RadioEngine:
                 "sentinel_demod_bw_hz": self.demod.bandwidth_hz if self.sentinel.running else None,
                 "sentinel_detect_bw_hz": self.sentinel.active_detect_bw_hz,
                 "sentinel_capture_sr_hz": self.sentinel.active_capture_sr_hz,
+                "sentinel_session_count": getattr(self.sentinel, "session_count", 0),
+                "sentinel_blocked_count": getattr(self.sentinel, "blocked_count_session", 0),
+                "signal_health": None if (self.sentinel.running or self.sdr is None) else self._latest_health,
                 "fps": fps_val,
             }
 
@@ -687,6 +744,7 @@ class RadioEngine:
             sentinel_listen = self._sentinel_audio_allowed()
             need_rec_snap = (not sentinel_active) and (not self._paused)
             state_snap: Optional[dict[str, Any]] = None
+            health_bb: Optional[tuple[np.ndarray, float, int, str]] = None
             with self._state_lock:
                 self._recent_iq.append(iq)
                 spec_db = self.spectrum.update(iq)
@@ -712,8 +770,19 @@ class RadioEngine:
                 else:
                     audio_f32 = self.demod.process(iq)
                     use_denoise = self.ai_denoise_enabled and self.demod.squelch_open
+                    if not self._paused and self.demod.last_baseband_iq is not None:
+                        health_bb = (
+                            self.demod.last_baseband_iq,
+                            float(self.demod.last_baseband_rate_hz),
+                            int(self.tuned_freq_hz),
+                            str(self.demod.mode),
+                        )
                 denoise_strength = self.ai_denoise_strength
                 denoise_profile = self.ai_denoise_profile
+
+            if health_bb is not None:
+                with self._health_lock:
+                    self._health_tracker.push_baseband(*health_bb)
 
             if state_snap is not None:
                 # Feed raw IQ + state snapshot into always-on pre-record / continuous recorder
@@ -1202,6 +1271,7 @@ class RadioEngine:
         snr_scale: float = 1.0,
         restore_prev: bool = True,
         publish_frames: bool = False,
+        inspect_candidates: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, float]]:
         self._require_sdr()
         assert self.sdr is not None and self.info is not None
@@ -1238,6 +1308,7 @@ class RadioEngine:
                         )
                         if publish_frames
                         else None,
+                        inspect_candidates=inspect_candidates,
                     )
                 finally:
                     if woke_for_scan and self._paused and not self.sentinel.running:
@@ -1264,6 +1335,7 @@ class RadioEngine:
         step_hz: int = 25_000,
         snr_scale: float = 1.0,
         restore_prev: bool = True,
+        inspect_candidates: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, float]]:
         """Auto-CFAR band scan used by Sentinel patrol with live mini-monitor spectrum streaming."""
         return self._run_band_sweep(
@@ -1274,6 +1346,7 @@ class RadioEngine:
             snr_scale=snr_scale,
             restore_prev=restore_prev,
             publish_frames=True,
+            inspect_candidates=inspect_candidates,
         )
 
     def scan_band(
@@ -1368,6 +1441,9 @@ class RadioEngine:
                 else None,
                 "bookmarks": bms,
                 "band_presets": BAND_PRESETS,
+                "bandplan": get_bandplan_segments(ui_st.get("custom_bandplan")),
+                "bandplan_categories": BANDPLAN_CATEGORIES,
+                "signal_health": None if (self.sentinel.running or self.sdr is None) else self._latest_health,
                 "ui_settings": ui_st,
                 "error": self._error,
             }
