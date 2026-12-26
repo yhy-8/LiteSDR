@@ -5,6 +5,7 @@ __pycache__/
 
 # Local environment override (e.g. LITESDR_PYTHON=/path/to/conda/python)
 .env
+.litesdr.lock
 
 # Runtime recordings, settings, bookmarks & Sentinel captured data
 recordings/

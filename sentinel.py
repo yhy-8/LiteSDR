@@ -36,6 +36,7 @@ from bookmarks import format_frequency
 from dsp import build_complex_decimator_chain, clamp_mode_bandwidth, compute_avg_psd_power, freq_shift_iq
 from gpu_ai import render_demod_preview_wav
 from recording_store import complex_to_ci16_bytes
+from sdr_device import SDRDeviceError
 from sentinel_baseline import DEFAULT_BASELINE_TOL_HZ, DEFAULT_BUCKET_HZ, SentinelBaselineTracker
 from sentinel_store import EventStore, build_patrol_band, load_sigmf_iq, normalize_patrol_bands
 from settings_store import DEFAULT_PATROL_BANDS, SettingsStore, get_default_settings
@@ -447,6 +448,45 @@ class SentinelAgent:
         self._persist_config_snapshot(snap)
         return self.get_status()
 
+    def set_bands_enabled(
+        self,
+        *,
+        enable: Optional[list[str] | str] = None,
+        disable: Optional[list[str] | str] = None,
+    ) -> dict[str, Any]:
+        """Atomically enable/disable patrol bands by ID (or 'all') without full read-modify-write."""
+        def _norm(raw: Optional[list[str] | str]) -> list[str]:
+            if raw is None:
+                return []
+            if isinstance(raw, str):
+                return [x.strip() for x in raw.split(",") if x.strip()]
+            return [str(x).strip() for x in raw if str(x).strip()]
+
+        en_ids = _norm(enable)
+        dis_ids = _norm(disable)
+        with self._lock:
+            known = {str(b["id"]) for b in self.bands}
+            for bid in (*en_ids, *dis_ids):
+                if bid != "all" and bid not in known:
+                    raise ValueError(f"未知频段 ID: {bid}（可用: {', '.join(sorted(known))}）")
+            if "all" in dis_ids:
+                for b in self.bands:
+                    b["enabled"] = False
+            if "all" in en_ids:
+                for b in self.bands:
+                    b["enabled"] = True
+            dis_set = {x for x in dis_ids if x != "all"}
+            en_set = {x for x in en_ids if x != "all"}
+            for b in self.bands:
+                bid = str(b["id"])
+                if bid in dis_set:
+                    b["enabled"] = False
+                if bid in en_set:
+                    b["enabled"] = True
+            snap = self._snapshot_config_locked()
+        self._persist_config_snapshot(snap)
+        return self.get_status()
+
     def reset_baseline(self) -> dict[str, Any]:
         with self._lock:
             self._clear_baseline_locked()
@@ -680,7 +720,10 @@ class SentinelAgent:
                         chunk = stream_q.get(timeout=0.3)
                     except queue.Empty:
                         continue
-                    if chunk is None or chunk.size == 0:
+                    if chunk is None:
+                        end_reason = "device_disconnected"
+                        break
+                    if chunk.size == 0:
                         continue
 
                     now = time.monotonic()
@@ -1175,6 +1218,7 @@ class SentinelAgent:
             "denoise_profile_label": prof_label,
             "denoise_strength": round(eff_strength, 3),
             "audio_url": f"/api/clips/{tag}?t={int(time.time() * 1000)}",
+            "file_path": os.path.abspath(out_path),
             "duration_sec": dur_sec,
         }
         self.store.set_event_preview(key, result)
@@ -1193,6 +1237,11 @@ class SentinelAgent:
                     self._step_bookmarks()
                 else:
                     self._step_patrol()
+            except (SDRDeviceError, OSError) as exc:
+                self._status_text = f"SDR 硬件断流，等待自动重连: {exc}"
+                if hasattr(self.engine, "report_sdr_io_error"):
+                    self.engine.report_sdr_io_error(exc)
+                self._stop_evt.wait(1.0)
             except Exception as exc:
                 self._status_text = f"循环监听异常: {exc}"
                 self._stop_evt.wait(1.5)

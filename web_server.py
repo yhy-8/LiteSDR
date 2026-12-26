@@ -8,6 +8,8 @@ import json
 import os
 import queue
 import re
+import select
+import socket
 import sys
 import threading
 from http import HTTPStatus
@@ -16,7 +18,10 @@ from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 from bookmarks import parse_frequency
+from dsp import MODES, SpectrumAnalyzer
+from gpu_ai import DENOISE_PROFILES
 from radio_engine import AIModelUnavailableError, ManualModeConflictError, RadioEngine
+from sentinel import VALID_MONITOR_MODES, VALID_NOISE_FILTER_MODES, VALID_STRATEGIES
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
@@ -64,6 +69,69 @@ def _sanitize_download_name(raw_name: str, fallback: str) -> str:
     return clean or fallback
 
 
+def build_api_schema() -> dict[str, Any]:
+    """Build a compact, self-describing API contract directly from live server definitions."""
+    return {
+        "service": "LiteSDR",
+        "cli": {
+            "status": "./LiteSDR status",
+            "schema": "./LiteSDR schema",
+            "call": "./LiteSDR call [GET|POST] <path> [key=val ...] [--data JSON]",
+            "info": "./LiteSDR info --json",
+        },
+        "notes": [
+            "GET /api/state?compact=1 and GET /api/sentinel/events?compact=1 omit bulky static/waveform arrays (recommended for Agents).",
+            "Frequencies accept integer Hz (freq_hz/start_hz/end_hz) or human text (text/start_text/end_text, e.g. '433.92M', '98.5').",
+            "Sentinel and manual tuner controls are mutually exclusive (returns HTTP 409 code=SENTINEL_ACTIVE while sentinel runs).",
+            "Event & session payloads include absolute local file paths (iq_path/meta_path/wav_path/raw_path/preview.file_path).",
+        ],
+        "enums": {
+            "mode": list(MODES),
+            "monitor_mode": list(VALID_MONITOR_MODES),
+            "watch_mode": ["patrol", "monitor_span", "bookmarks"],
+            "strategy": list(VALID_STRATEGIES),
+            "noise_filter_mode": list(VALID_NOISE_FILTER_MODES),
+            "tune_mode": ["free", "center"],
+            "fft_size": list(SpectrumAnalyzer.VALID_FFT_SIZES),
+            "denoise_profile": list(DENOISE_PROFILES.keys()),
+            "audio_source": ["live", "sentinel"],
+        },
+        "endpoints": [
+            {"method": "GET", "path": "/api/schema", "desc": "Return this API contract"},
+            {"method": "GET", "path": "/api/state", "query": {"compact": "1|0 (1 omits bandplan/presets/modes)"}, "desc": "Runtime status, paths, hardware, sentinel & recording state"},
+            {"method": "GET", "path": "/api/stream", "desc": "Chunked SSE stream of live spectrum, S-meter, health & status frames"},
+            {"method": "GET", "path": "/api/audio/stream", "query": {"source": "live|sentinel"}, "desc": "Chunked 48 kHz mono s16le raw PCM audio stream"},
+            {"method": "GET", "path": "/api/sentinel/events", "query": {"limit": "int (default 80)", "compact": "1|0 (1 omits timeline/sparkline)"}, "desc": "List sentinel SigMF captures"},
+            {"method": "GET", "path": "/api/sentinel/events/<id>", "desc": "Full single capture detail including telemetry & iq_path"},
+            {"method": "GET", "path": "/api/recordings", "query": {"limit": "int (default 80)"}, "desc": "List manual/pre-record (.wav + .sdrraw) sessions"},
+            {"method": "GET", "path": "/api/recordings/<id>", "desc": "Single recording session detail with segments & paths"},
+            {"method": "GET", "path": "/api/recordings/spectrogram", "query": {"id": "session_id", "t0": "float", "t1": "float", "f0": "float", "f1": "float", "w": "int", "h": "int"}, "desc": "Render on-demand viewport spectrogram from .sdrraw"},
+            {"method": "GET", "path": "/api/ai/status", "desc": "Optional AI denoise runtime, models & sentinel status"},
+            {"method": "GET", "path": "/api/ai/models", "desc": "Optional AI denoise model download status"},
+            {"method": "POST", "path": "/api/hardware/reconnect", "desc": "Detect and attach RTL-SDR hardware"},
+            {"method": "POST", "path": "/api/hardware", "body": {"sample_rate_hz": "int", "gain_db": "float|null", "if_bandwidth_hz": "int|null", "ppm": "float", "step_hz": "int", "tune_mode": "free|center", "fft_size": "int"}, "desc": "Configure RF hardware & FFT"},
+            {"method": "POST", "path": "/api/tune", "body": {"freq_hz|text": "int|str", "recenter": "bool", "tune_mode": "free|center", "mode": "enum", "bandwidth_hz": "int"}, "desc": "Tune frequency (optionally switching mode & filter BW atomically)"},
+            {"method": "POST", "path": "/api/center", "body": {"center_hz|text": "int|str", "keep_vfo": "bool", "keep_relative_vfo": "bool"}, "desc": "Set RF hardware center frequency"},
+            {"method": "POST", "path": "/api/mode", "body": {"mode": "enum", "bandwidth_hz": "int"}, "desc": "Switch demodulation mode"},
+            {"method": "POST", "path": "/api/bandwidth", "body": {"bandwidth_hz": "int"}, "desc": "Set demodulation filter bandwidth"},
+            {"method": "POST", "path": "/api/bandwidth/auto", "desc": "Auto-estimate optimal filter bandwidth from live spectrum"},
+            {"method": "POST", "path": "/api/audio", "body": {"volume": "0.0..2.0", "muted": "bool", "squelch_db": "float|null"}, "desc": "Set global audio volume, mute, or squelch"},
+            {"method": "POST", "path": "/api/pause", "body": {"paused": "bool (omit to toggle)"}, "desc": "Pause/resume live RX & USB standby"},
+            {"method": "POST", "path": "/api/scan", "body": {"start_hz|start_text": "int|str", "end_hz|end_text": "int|str", "step_hz": "int", "snr_db": "float"}, "desc": "Sweep frequency range and list active peaks"},
+            {"method": "POST", "path": "/api/bookmarks", "body": {"action": "add|delete", "name": "str", "freq_hz|text": "int|str", "mode": "enum", "bandwidth_hz": "int", "index": "int"}, "desc": "Manage bookmarks"},
+            {"method": "POST", "path": "/api/sentinel/control", "body": {"action": "status|configure|start|stop|skip|reset_baseline|add_band|remove_band|set_bands", "watch_mode": "enum", "strategy": "enum", "noise_filter_mode": "enum", "monitor_audio": "bool", "monitor_mode": "enum", "bands": "list[band]", "hangover_sec": "float", "max_record_sec": "float", "cooldown_sec": "float", "enable": "list[band_id]|'all'", "disable": "list[band_id]|'all'", "start_hz|start_text": "int|str", "end_hz|end_text": "int|str", "step_hz|step_text": "int|str", "label": "str", "enabled": "bool", "id": "band_id", "ignore": "bool", "restore_manual": "bool"}, "desc": "Control autonomous cyclic monitor & patrol bands"},
+            {"method": "POST", "path": "/api/sentinel/preview", "body": {"id": "event_id", "mode": "enum", "bandwidth_hz": "int", "denoise": "bool", "denoise_profile": "enum", "denoise_strength": "0.2..1.0"}, "desc": "Offline-demodulate a SigMF capture to WAV and return file_path"},
+            {"method": "POST", "path": "/api/sentinel/events", "body": {"action": "delete|clear|ignore|clear_ignores|update_ignore|unignore", "id": "event_or_ignore_id", "ev_id": "event_id", "freq_hz|freq_text": "int|str", "tolerance_hz": "int", "reason": "str", "enabled": "bool", "compact": "bool (default true)"}, "desc": "Delete captures or manage noise ignore list"},
+            {"method": "POST", "path": "/api/recording/config", "body": {"pre_record_enabled": "bool", "pre_record_sec": "5..180", "iq_mode": "full_span|vfo_240k", "iq_bandwidth_hz": "int (0=full_span)"}, "desc": "Configure rolling pre-record & IQ capture width"},
+            {"method": "POST", "path": "/api/recording/action", "body": {"action": "save_prerecord|start_continuous|stop_continuous", "include_prerecord": "bool"}, "desc": "Save pre-record buffer or start/stop continuous recording"},
+            {"method": "POST", "path": "/api/recordings/delete", "body": {"action": "delete|clear", "id": "session_id"}, "desc": "Delete recording session(s)"},
+            {"method": "POST", "path": "/api/recordings/redemod", "body": {"id": "session_id", "t_start": "float", "t_end": "float", "freq_hz": "int", "mode": "enum", "bandwidth_hz": "int", "denoise": "bool", "denoise_profile": "enum", "denoise_strength": "0.2..1.0"}, "desc": "Offline re-demodulate a time/frequency slice to WAV"},
+            {"method": "POST", "path": "/api/ai/denoise", "body": {"enabled": "bool", "profile": "enum", "strength": "0.2..1.0"}, "desc": "Configure optional neural audio denoise"},
+            {"method": "POST", "path": "/api/ai/models/download", "body": {"model": "all|mossformer2_48k|mpsenet|gtcrn"}, "desc": "Download optional AI denoise weights"},
+            {"method": "POST", "path": "/api/settings/ui", "body": {"db_view_min": "float", "db_view_max": "float", "bandplan_enabled": "bool", "scan_start": "str", "scan_end": "str", "scan_step_khz": "int", "scan_snr": "float"}, "desc": "Persist Web UI preferences"},
+            {"method": "POST", "path": "/api/settings/reset", "desc": "Reset all persistent settings to factory defaults"},
+        ],
+    }
 def _parse_freq_arg(
     body: dict[str, Any],
     text_key: str,
@@ -132,7 +200,10 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
         if length > MAX_JSON_BODY_BYTES:
             raise ValueError("Request body too large")
         raw = self.rfile.read(length)
-        return json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON request body must be an object")
+        return data
 
     def _serve_static(self, rel_path: str) -> None:
         if rel_path in ("", "/"):
@@ -152,37 +223,112 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _serve_sse(self, qs: dict[str, list[str]]) -> None:
+    def _peer_closed(self) -> bool:
+        """Non-blocking check for TCP peer close so idle streaming handlers clean up immediately."""
+        try:
+            rlist, _, _ = select.select([self.connection], [], [], 0.0)
+            if rlist:
+                peek = self.connection.recv(1, socket.MSG_PEEK)
+                return not peek
+        except OSError:
+            return True
+        return False
+
+    def _configure_stream_socket(self, write_timeout_sec: float = 10.0) -> None:
+        """Enable TCP keepalive & bounded write timeout so dead Wi-Fi/mobile peers clean up fast."""
+        try:
+            self.connection.settimeout(float(write_timeout_sec))
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            if hasattr(socket, "TCP_KEEPIDLE"):
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15)
+            if hasattr(socket, "TCP_KEEPINTVL"):
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+            if hasattr(socket, "TCP_KEEPCNT"):
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        except OSError:
+            pass
+
+    def _write_chunked(self, data: bytes) -> None:
+        if not data:
+            return
+        # Single write so unbuffered TCP_NODELAY sockets emit 1 TCP segment per chunk instead of 3.
+        self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+        self.wfile.flush()
+
+    def _end_chunked(self) -> None:
+        try:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except OSError:
+            pass
+
+    def _serve_sse(self) -> None:
         self.close_connection = True
+        self._configure_stream_socket(10.0)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
+        self.wfile.flush()
 
         q = self.engine.subscribe()
-        client_id = (qs.get("client_id") or [f"sse_{id(q)}"])[0]
-        page = (qs.get("page") or ["live"])[0]
-        self.engine.register_web_client(client_id, page)
         try:
             while True:
                 try:
                     frame = q.get(timeout=2.0)
                 except queue.Empty:
-                    self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
+                    self._write_chunked(b": ping\n\n")
                     continue
                 if frame is None:
+                    self._end_chunked()
                     break
                 msg = f"data: {json.dumps(frame, separators=(',', ':'))}\n\n".encode("utf-8")
-                self.wfile.write(msg)
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self._write_chunked(msg)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
             pass
         finally:
-            self.engine.unregister_web_client(client_id)
             self.engine.unsubscribe(q)
+
+    def _serve_audio_stream(self, qs: dict[str, list[str]]) -> None:
+        """Stream live 48 kHz mono s16le PCM over HTTP/1.1 chunked encoding for Web Audio & CLI."""
+        req_source = (qs.get("source") or ["live"])[0]
+        hub = self.engine.audio_hub
+        src, q = hub.subscribe(req_source)
+        self.close_connection = True
+        self._configure_stream_socket(10.0)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("X-Audio-Source", src)
+            self.send_header("X-Audio-Sample-Rate", str(hub.sample_rate))
+            self.send_header("X-Audio-Channels", str(hub.channels))
+            self.send_header("X-Audio-Format", "s16le")
+            self.end_headers()
+            self.wfile.flush()
+
+            while True:
+                try:
+                    chunk = q.get(timeout=0.5)
+                except queue.Empty:
+                    if self._peer_closed():
+                        break
+                    continue
+                if chunk is None:
+                    self._end_chunked()
+                    break
+                self._write_chunked(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            pass
+        finally:
+            hub.unsubscribe(src, q)
 
     def _serve_file_from_dir(
         self,
@@ -265,8 +411,12 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
     # GET Route Handlers
     # ------------------------------------------------------------------
-    def _get_state(self, _qs: dict[str, list[str]]) -> None:
-        self._send_json(self.engine.get_state())
+    def _get_schema(self, _qs: dict[str, list[str]]) -> None:
+        self._send_json(build_api_schema())
+
+    def _get_state(self, qs: dict[str, list[str]]) -> None:
+        compact = (qs.get("compact") or [""])[0].lower() in ("1", "true", "yes")
+        self._send_json(self.engine.get_state(include_static=not compact, include_modes=not compact))
 
     def _get_ai_status(self, _qs: dict[str, list[str]]) -> None:
         self._send_json({"ai": self.engine.ai.get_status(), "sentinel": self.engine.sentinel.get_status()})
@@ -276,9 +426,10 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
 
     def _get_sentinel_events(self, qs: dict[str, list[str]]) -> None:
         limit = int(qs.get("limit", ["80"])[0])
+        compact = (qs.get("compact") or [""])[0].lower() in ("1", "true", "yes")
         self._send_json(
             {
-                "events": self.engine.sentinel.store.list_events(limit=limit),
+                "events": self.engine.sentinel.store.list_events(limit=limit, compact=compact),
                 "sentinel": self.engine.sentinel.get_status(),
             }
         )
@@ -330,6 +481,16 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
                 self._serve_file_from_dir(base_dir, fn, ctype, download=dl, download_name=dl_name)
                 return True
 
+        if path.startswith("/api/sentinel/events/"):
+            ev_id = unquote(path[len("/api/sentinel/events/") :]).strip("/")
+            if ev_id and "/" not in ev_id:
+                ev = self.engine.sentinel.store.get_event(ev_id)
+                if not ev:
+                    self._send_json({"error": "Event not found"}, status=404)
+                else:
+                    self._send_json({"event": ev})
+                return True
+
         if path.startswith("/api/recordings/"):
             sid_str = unquote(path[len("/api/recordings/") :]).strip("/")
             if sid_str and "/" not in sid_str:
@@ -347,7 +508,10 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if path == "/api/stream":
-            self._serve_sse(qs)
+            self._serve_sse()
+            return
+        if path == "/api/audio/stream":
+            self._serve_audio_stream(qs)
             return
 
         try:
@@ -379,13 +543,21 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
         freq_hz = _parse_freq_arg(body, "text", "freq_hz")
         assert freq_hz is not None
         self._send_json(
-            self.engine.tune(freq_hz, recenter=bool(body.get("recenter", False)), tune_mode=body.get("tune_mode"))
+            self.engine.tune(
+                freq_hz,
+                recenter=bool(body.get("recenter", False)),
+                tune_mode=body.get("tune_mode"),
+                mode=body.get("mode"),
+                bandwidth_hz=int(body["bandwidth_hz"]) if body.get("bandwidth_hz") is not None else None,
+            )
         )
 
     def _post_center(self, body: dict[str, Any]) -> None:
+        center_hz = _parse_freq_arg(body, "text", "center_hz")
+        assert center_hz is not None
         self._send_json(
             self.engine.set_center_freq(
-                int(body["center_hz"]),
+                center_hz,
                 keep_vfo=bool(body.get("keep_vfo", True)),
                 keep_relative_vfo=bool(body.get("keep_relative_vfo", False)),
             )
@@ -437,22 +609,25 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
         action = str(body.get("action", ""))
         if action == "save_prerecord":
             sess = self.engine.save_prerecord_session()
-            self._send_json({"session": sess, "state": self.engine.get_state()})
+            self._send_json({"session": sess, "state": self.engine.get_state(include_static=False, include_modes=False)})
         elif action == "start_continuous":
             st = self.engine.start_continuous_recording(include_prerecord=bool(body.get("include_prerecord", True)))
             self._send_json({"state": st})
         elif action == "stop_continuous":
             sess = self.engine.stop_continuous_recording()
-            self._send_json({"session": sess, "state": self.engine.get_state()})
+            self._send_json({"session": sess, "state": self.engine.get_state(include_static=False, include_modes=False)})
         else:
             raise ValueError(f"Unknown recording action: {action}")
 
     def _post_recordings_delete(self, body: dict[str, Any]) -> None:
         store = self.engine.session_recorder.store
-        if str(body.get("action", "delete")) == "clear":
+        action = str(body.get("action", "delete"))
+        if action == "clear":
             store.clear_sessions()
-        else:
+        elif action == "delete":
             store.delete_session(str(body["id"]))
+        else:
+            raise ValueError(f"Unknown recordings delete action: {action}")
         self._send_json(
             {
                 "sessions": store.list_sessions(),
@@ -474,19 +649,6 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
             ai=self.engine.ai,
         )
         self._send_json(res)
-
-    def _post_ui_page(self, body: dict[str, Any]) -> None:
-        cid = str(body.get("client_id", ""))
-        page = str(body.get("page", "live"))
-        if cid:
-            self.engine.set_web_client_page(cid, page)
-        self._send_json({"ok": True, "page": page})
-
-    def _post_ui_disconnect(self, body: dict[str, Any]) -> None:
-        cid = str(body.get("client_id", ""))
-        if cid:
-            self.engine.unregister_web_client(cid)
-        self._send_json({"ok": True})
 
     def _post_ui_settings(self, body: dict[str, Any]) -> None:
         self._send_json({"ui_settings": self.engine.update_ui_settings(body if isinstance(body, dict) else {})})
@@ -531,9 +693,16 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
             )
         elif action == "remove_band":
             st = self.engine.sentinel.remove_band(str(body["id"]))
-        else:
+        elif action == "set_bands":
+            st = self.engine.sentinel.set_bands_enabled(
+                enable=body.get("enable"),
+                disable=body.get("disable"),
+            )
+        elif action in ("status", "configure"):
             st = self.engine.sentinel.get_status()
-        self._send_json({"sentinel": st, "state": self.engine.get_state()})
+        else:
+            raise ValueError(f"Unknown sentinel control action: {action}")
+        self._send_json({"sentinel": st, "state": self.engine.get_state(include_static=False, include_modes=False)})
 
     def _post_sentinel_preview(self, body: dict[str, Any]) -> None:
         res = self.engine.sentinel.demodulate_capture_preview(
@@ -577,7 +746,10 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
             )
         elif action == "unignore":
             store.remove_ignore(int(body["id"]))
-        self._send_json({"events": store.list_events(), "sentinel": self.engine.sentinel.get_status()})
+        else:
+            raise ValueError(f"Unknown sentinel events action: {action}")
+        compact = bool(body.get("compact", True))
+        self._send_json({"events": store.list_events(compact=compact), "sentinel": self.engine.sentinel.get_status()})
 
     def _post_scan(self, body: dict[str, Any]) -> None:
         start_hz = _parse_freq_arg(body, "start_text", "start_hz")
@@ -591,9 +763,10 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
     def _post_bookmarks(self, body: dict[str, Any]) -> None:
         action = str(body.get("action", "add"))
         if action == "add":
+            freq_hz = _parse_freq_arg(body, "text", "freq_hz", required=False)
             bms = self.engine.bookmarks.add(
                 name=str(body.get("name", "")),
-                freq_hz=int(body.get("freq_hz", self.engine.tuned_freq_hz)),
+                freq_hz=int(freq_hz if freq_hz is not None else self.engine.tuned_freq_hz),
                 mode=str(body.get("mode", self.engine.demod.mode)),
                 bandwidth_hz=body.get("bandwidth_hz", self.engine.demod.bandwidth_hz),
             )
@@ -626,6 +799,7 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
 
 
 _GET_ROUTES: dict[str, Callable[[_SDRRequestHandler, dict[str, list[str]]], None]] = {
+    "/api/schema": _SDRRequestHandler._get_schema,
     "/api/state": _SDRRequestHandler._get_state,
     "/api/ai/status": _SDRRequestHandler._get_ai_status,
     "/api/ai/models": _SDRRequestHandler._get_ai_models,
@@ -650,8 +824,6 @@ _POST_ROUTES: dict[str, Callable[[_SDRRequestHandler, dict[str, Any]], None]] = 
     "/api/recording/action": _SDRRequestHandler._post_recording_action,
     "/api/recordings/delete": _SDRRequestHandler._post_recordings_delete,
     "/api/recordings/redemod": _SDRRequestHandler._post_recordings_redemod,
-    "/api/ui/page": _SDRRequestHandler._post_ui_page,
-    "/api/ui/disconnect": _SDRRequestHandler._post_ui_disconnect,
     "/api/settings/ui": _SDRRequestHandler._post_ui_settings,
     "/api/settings/reset": _SDRRequestHandler._post_settings_reset,
     "/api/sentinel/control": _SDRRequestHandler._post_sentinel_control,

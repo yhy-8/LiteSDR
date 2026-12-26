@@ -219,6 +219,7 @@ async function commitLiveDenoiseStrength(pct) {
 function commitGlobalVolume(pct, persistNow = false) {
   const clampedPct = Math.max(0, Math.min(200, Math.round(Number(pct) || 0)));
   const v = clampedPct / 100;
+  state.audioLocalLockUntil = performance.now() + 350;
   state.volume = v;
   state.muted = false;
   $("rngVol").value = String(clampedPct);
@@ -328,11 +329,12 @@ export function applyTopbarState() {
       $("gainManualWrap").style.display = "none";
     }
   } else {
-    $("devBadge").textContent = "未连接 SDR";
+    $("devBadge").textContent = state.reconnecting ? "重连 SDR 中..." : "未连接 SDR";
     $("devBadge").classList.add("warn");
     $("btnReconnect").style.display = "";
     $("devInfoTip").innerHTML = `
-      <div><b>状态：</b>离线模式（未检测到 SDR）</div>
+      <div><b>状态：</b>${state.reconnecting ? "USB 断流自动重连中" : "离线模式（未检测到 SDR）"}</div>
+      ${state.device_error ? `<div><b>详情：</b>${escapeHtml(state.device_error)}</div>` : ""}
       <div><b>采样带宽：</b>${(state.sample_rate_hz / 1e6).toFixed(2)} MHz</div>
       <div><b>硬件 IF：</b>${ifTipTxt}</div>
       <div><b>FFT 点数：</b>${state.fft_size} 点</div>
@@ -374,6 +376,7 @@ export function initTopbar() {
   }, { passive: false });
   $("btnMute").onclick = async () => {
     const nextMuted = !state.muted;
+    state.audioLocalLockUntil = performance.now() + 350;
     state.muted = nextMuted;
     syncAudioRouting();
     try { appHooks.applyState(await api("/api/audio", { muted: nextMuted })); }

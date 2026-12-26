@@ -20,6 +20,7 @@ END_REASON_LABELS = {
     "auto_noise": "已标定为常驻噪音",
     "user_stopped": "用户手动暂停",
     "user_skipped": "用户手动跳过",
+    "device_disconnected": "USB 设备断流",
     "manual_snapshot": "手动抓拍",
 }
 
@@ -121,12 +122,11 @@ class EventStore(SQLiteStoreBase):
         self.raw_dir = os.path.join(base_dir, "raw_iq")
         os.makedirs(self.clips_dir, exist_ok=True)
         os.makedirs(self.raw_dir, exist_ok=True)
-        super().__init__(os.path.join(base_dir, "events.db"))
+        super().__init__(os.path.join(base_dir, "events.db"), wal_mode=True)
         self._active_ignores_cache: list[tuple[int, int]] = []
         self._init_db()
         self._refresh_ignore_cache()
-        self.sync_with_disk(vacuum_if_changed=True)
-        self._vacuum_if_fragmented()
+        self.sync_with_disk(vacuum_if_changed=False)
 
     def _create_tables_locked(self, c: sqlite3.Connection) -> None:
         c.execute(
@@ -167,6 +167,7 @@ class EventStore(SQLiteStoreBase):
 
     def _init_db(self) -> None:
         with self._lock, self._conn() as c:
+            self._enable_wal_locked(c)
             self._create_tables_locked(c)
 
     def clip_filename(self, ev_id: str) -> str:
@@ -222,7 +223,7 @@ class EventStore(SQLiteStoreBase):
             row = c.execute("SELECT * FROM raw_captures WHERE id = ?", (cap_id,)).fetchone()
             return self._row_to_dict(row) if row else {}
 
-    def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_dict(self, row: sqlite3.Row, *, compact: bool = False) -> dict[str, Any]:
         d = dict(row)
         ev_id = str(d["id"])
         d["id"] = ev_id
@@ -230,16 +231,26 @@ class EventStore(SQLiteStoreBase):
         d["end_reason_label"] = END_REASON_LABELS.get(d.get("end_reason", ""), d.get("end_reason", ""))
         d["iq_url"] = f"/api/raw/{d['iq_file']}" if d.get("iq_file") else None
         d["meta_url"] = f"/api/raw/{d['meta_file']}" if d.get("meta_file") else None
+        d["iq_path"] = os.path.abspath(os.path.join(self.raw_dir, d["iq_file"])) if d.get("iq_file") else None
+        d["meta_path"] = os.path.abspath(os.path.join(self.raw_dir, d["meta_file"])) if d.get("meta_file") else None
         d["file_size_mb"] = round(d.get("file_size_bytes", 0) / (1024 * 1024), 2)
-        d["telemetry"] = self._parse_json_dict(d.pop("telemetry_json", "{}"))
+        tel = self._parse_json_dict(d.pop("telemetry_json", "{}"))
+        if compact:
+            tel.pop("power_timeline", None)
+            tel.pop("spectrum_preview_db", None)
+        d["telemetry"] = tel
         raw_prev = self._parse_json_dict(d.pop("preview_json", "{}"))
-        d["preview"] = self._build_preview_dict(
+        prev_name = self.clip_filename(ev_id)
+        prev = self._build_preview_dict(
             self.clips_dir,
-            self.clip_filename(ev_id),
+            prev_name,
             "/api/clips",
             raw_prev,
             _PREVIEW_META_KEYS,
         )
+        if prev is not None:
+            prev["file_path"] = os.path.abspath(os.path.join(self.clips_dir, prev_name))
+        d["preview"] = prev
         return d
 
     def set_event_preview(self, ev_id: str, preview_meta: dict[str, Any]) -> None:
@@ -263,18 +274,18 @@ class EventStore(SQLiteStoreBase):
                 else:
                     return self._row_to_dict(row)
             if stale:
-                self._vacuum_locked()
                 self._remove_clips_locked(key)
+                self._maybe_vacuum_locked()
         return None
 
-    def list_events(self, limit: int = 80) -> list[dict[str, Any]]:
-        self.sync_with_disk(vacuum_if_changed=True)
+    def list_events(self, limit: int = 80, *, compact: bool = False) -> list[dict[str, Any]]:
+        self.sync_with_disk(vacuum_if_changed=False)
         with self._lock, self._conn() as c:
             rows = c.execute(
                 "SELECT * FROM raw_captures ORDER BY created_at DESC, id DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
-            return [self._row_to_dict(r) for r in rows]
+            return [self._row_to_dict(r, compact=compact) for r in rows]
 
     def _remove_clips_locked(self, ev_id: str) -> None:
         key = os.path.basename(str(ev_id).strip())
@@ -284,7 +295,7 @@ class EventStore(SQLiteStoreBase):
         with self._lock:
             self._remove_clips_locked(ev_id)
 
-    def sync_with_disk(self, vacuum_if_changed: bool = True) -> int:
+    def sync_with_disk(self, vacuum_if_changed: bool = False) -> int:
         """Prune stale DB rows whose raw IQ files were deleted on disk, plus orphan clips/meta."""
         stale_ids: list[str] = []
         orphan_metas: list[str] = []
@@ -304,7 +315,7 @@ class EventStore(SQLiteStoreBase):
                 if stale_ids:
                     c.executemany("DELETE FROM raw_captures WHERE id = ?", [(i,) for i in stale_ids])
             if stale_ids and vacuum_if_changed:
-                self._vacuum_locked()
+                self._maybe_vacuum_locked()
 
             for fn in orphan_metas:
                 self._remove_file_quietly(os.path.join(self.raw_dir, fn))
@@ -335,8 +346,8 @@ class EventStore(SQLiteStoreBase):
                         if row[k]:
                             self._remove_file_quietly(os.path.join(self.raw_dir, row[k]))
                 c.execute("DELETE FROM raw_captures WHERE id = ?", (key,))
-            self._vacuum_locked()
             self._remove_clips_locked(key)
+            self._maybe_vacuum_locked()
 
     def clear_events(self) -> None:
         with self._lock:
@@ -347,8 +358,8 @@ class EventStore(SQLiteStoreBase):
                         if row[k]:
                             self._remove_file_quietly(os.path.join(self.raw_dir, row[k]))
                 c.execute("DELETE FROM raw_captures")
-            self._vacuum_locked()
             self._clear_dir_files(self.clips_dir)
+            self._maybe_vacuum_locked(force=True)
 
     # ------------------------------------------------------------------
     # Editable Noise Calibration / Ignore List (Smallest-Free Integer IDs)
@@ -430,7 +441,7 @@ class EventStore(SQLiteStoreBase):
             with self._conn() as c:
                 c.execute("DELETE FROM ignore_list")
             self._active_ignores_cache = []
-            self._vacuum_locked()
+            self._maybe_vacuum_locked()
         return []
 
     def _list_ignores_locked(self, c: sqlite3.Connection) -> list[dict[str, Any]]:

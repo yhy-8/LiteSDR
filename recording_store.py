@@ -82,8 +82,9 @@ class RecordingStore(SQLiteStoreBase):
         os.makedirs(self.previews_dir, exist_ok=True)
         super().__init__(os.path.join(recordings_dir, "recordings.db"))
         self._init_db()
-        self.sync_with_disk(vacuum_if_changed=True)
-        self._vacuum_if_fragmented()
+        self.sync_with_disk(vacuum_if_changed=False)
+        with self._lock:
+            self._maybe_vacuum_locked()
 
     def _create_tables_locked(self, c: sqlite3.Connection) -> None:
         c.execute(
@@ -113,6 +114,7 @@ class RecordingStore(SQLiteStoreBase):
 
     def _init_db(self) -> None:
         with self._lock, self._conn() as c:
+            self._enable_wal_locked(c)
             self._create_tables_locked(c)
 
     def preview_filename(self, sid: str) -> str:
@@ -200,6 +202,8 @@ class RecordingStore(SQLiteStoreBase):
         d["id"] = sid
         d["wav_url"] = f"/api/recordings/file/{d['wav_file']}"
         d["raw_url"] = f"/api/recordings/file/{d['raw_file']}"
+        d["wav_path"] = os.path.abspath(os.path.join(self.recordings_dir, d["wav_file"])) if d.get("wav_file") else None
+        d["raw_path"] = os.path.abspath(os.path.join(self.recordings_dir, d["raw_file"])) if d.get("raw_file") else None
         d["wav_mb"] = round(d["wav_bytes"] / (1024 * 1024), 2)
         d["raw_mb"] = round(d["raw_bytes"] / (1024 * 1024), 2)
         try:
@@ -208,13 +212,17 @@ class RecordingStore(SQLiteStoreBase):
             d["segments"] = []
         raw_prev = self._parse_json_dict(d.pop("preview_json", "{}"))
         d["band_count"] = self.count_rf_bands(d["segments"], iq_mode=d.get("iq_mode", "full_span"))
-        d["preview"] = self._build_preview_dict(
+        prev_name = self.preview_filename(sid)
+        prev = self._build_preview_dict(
             self.previews_dir,
-            self.preview_filename(sid),
+            prev_name,
             "/api/recordings/preview",
             raw_prev,
             _REPLAY_PREVIEW_META_KEYS,
         )
+        if prev is not None:
+            prev["file_path"] = os.path.abspath(os.path.join(self.previews_dir, prev_name))
+        d["preview"] = prev
         return d
 
     def set_session_preview(self, sid: str, preview_meta: dict[str, Any]) -> None:
@@ -222,7 +230,7 @@ class RecordingStore(SQLiteStoreBase):
         self._update_preview_meta("sessions", sid, preview_meta, _REPLAY_PREVIEW_META_KEYS)
 
     def list_sessions(self, limit: int = 80) -> list[dict[str, Any]]:
-        self.sync_with_disk(vacuum_if_changed=True)
+        self.sync_with_disk(vacuum_if_changed=False)
         with self._lock, self._conn() as c:
             total = int(c.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
             rows = c.execute(
@@ -258,7 +266,7 @@ class RecordingStore(SQLiteStoreBase):
                     ).fetchone()[0]
                     d["display_no"] = int(rank)
             if stale:
-                self._vacuum_locked()
+                self._maybe_vacuum_locked()
                 self._remove_previews_locked(key)
                 return None
 
@@ -282,7 +290,7 @@ class RecordingStore(SQLiteStoreBase):
         with self._lock:
             self._remove_previews_locked(sid)
 
-    def sync_with_disk(self, vacuum_if_changed: bool = True) -> int:
+    def sync_with_disk(self, vacuum_if_changed: bool = False) -> int:
         """Prune stale session rows whose .wav or .sdrraw backing file was deleted on disk, plus orphan previews."""
         stale_ids: list[str] = []
         valid_ids: set[str] = set()
@@ -300,7 +308,7 @@ class RecordingStore(SQLiteStoreBase):
                 if stale_ids:
                     c.executemany("DELETE FROM sessions WHERE id = ?", [(i,) for i in stale_ids])
             if stale_ids and vacuum_if_changed:
-                self._vacuum_locked()
+                self._maybe_vacuum_locked()
 
             valid_preview_names = {self.preview_filename(vid) for vid in valid_ids}
             self._prune_orphan_wavs_locked(self.previews_dir, valid_preview_names)
@@ -315,7 +323,7 @@ class RecordingStore(SQLiteStoreBase):
                     for k in ("wav_file", "raw_file"):
                         self._remove_file_quietly(os.path.join(self.recordings_dir, row[k]))
                 c.execute("DELETE FROM sessions WHERE id = ?", (key,))
-            self._vacuum_locked()
+            self._maybe_vacuum_locked()
             self._remove_previews_locked(key)
 
     def clear_sessions(self) -> None:
@@ -326,5 +334,5 @@ class RecordingStore(SQLiteStoreBase):
                     for k in ("wav_file", "raw_file"):
                         self._remove_file_quietly(os.path.join(self.recordings_dir, row[k]))
                 c.execute("DELETE FROM sessions")
-            self._vacuum_locked()
+            self._maybe_vacuum_locked()
             self._clear_dir_files(self.previews_dir)

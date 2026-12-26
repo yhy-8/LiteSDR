@@ -31,7 +31,7 @@ from ai_registry import (
     ModelDownloadManager,
     torch,
 )
-from audio_out import write_wav_f32
+from audio_stream import write_wav_f32
 from band_scanner import extract_rf_telemetry
 from dsp import demodulate_iq_offline, resample_audio
 

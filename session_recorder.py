@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import numpy as np
 from scipy.fft import fft as _sp_fft
 
-from audio_out import float32_to_pcm16_bytes
+from audio_stream import float32_to_pcm16_bytes
 from dsp import (
     StatefulFIRDecimator,
     build_complex_decimator_chain,
@@ -104,9 +104,11 @@ class SessionRecorder:
         self.iq_bandwidth_hz: int = 0   # 0 = full span lossless cu8; 8k..3.2M = VFO baseband ci16_le
         self.iq_mode: str = "full_span"
 
-        # Rolling pre-record ring buffers
+        # Rolling pre-record ring buffers (with O(1) tracked byte sizes)
         self._iq_ring: collections.deque[_IQRingItem] = collections.deque()
         self._audio_ring: collections.deque[_AudioRingItem] = collections.deque()
+        self._iq_ring_bytes: int = 0
+        self._audio_ring_bytes: int = 0
 
         # Narrowband VFO baseband decimator chain (used when iq_bandwidth_hz > 0)
         self._vfo_decims: list[StatefulFIRDecimator] = []
@@ -137,6 +139,10 @@ class SessionRecorder:
         return self._active
 
     @property
+    def needs_audio(self) -> bool:
+        return (self._active or self.pre_record_enabled) and not self._suspended_for_sentinel
+
+    @property
     def duration_sec(self) -> float:
         with self._lock:
             if not self._active:
@@ -154,8 +160,6 @@ class SessionRecorder:
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
-            iq_bytes_ring = sum(len(x.raw_bytes) for x in self._iq_ring)
-            aud_bytes_ring = sum(len(x.pcm_bytes) for x in self._audio_ring)
             return {
                 "active": self._active,
                 "state": "recording" if self._active else ("buffering" if (self.pre_record_enabled and not self._suspended_for_sentinel) else "idle"),
@@ -163,7 +167,7 @@ class SessionRecorder:
                 "pre_record_enabled": self.pre_record_enabled,
                 "pre_record_sec": self.pre_record_sec,
                 "buffered_sec": round(self.buffered_sec, 1),
-                "buffer_mb": round((iq_bytes_ring + aud_bytes_ring) / (1024 * 1024), 1),
+                "buffer_mb": round((self._iq_ring_bytes + self._audio_ring_bytes) / (1024 * 1024), 1),
                 "iq_mode": self.iq_mode,
                 "iq_bandwidth_hz": self.iq_bandwidth_hz,
                 "pre_included_sec": round(self._cur_pre_included_sec, 1) if self._active else 0.0,
@@ -231,13 +235,15 @@ class SessionRecorder:
     def _clear_rings_locked(self) -> None:
         self._iq_ring.clear()
         self._audio_ring.clear()
+        self._iq_ring_bytes = 0
+        self._audio_ring_bytes = 0
 
     def _trim_rings_locked(self, now: float) -> None:
         cutoff = now - self.pre_record_sec - 0.5
         while self._iq_ring and self._iq_ring[0].ts < cutoff:
-            self._iq_ring.popleft()
+            self._iq_ring_bytes -= len(self._iq_ring.popleft().raw_bytes)
         while self._audio_ring and self._audio_ring[0].ts < cutoff:
-            self._audio_ring.popleft()
+            self._audio_ring_bytes -= len(self._audio_ring.popleft().pcm_bytes)
 
     @staticmethod
     def _selection_center_hz(st: dict[str, Any]) -> int:
@@ -391,13 +397,17 @@ class SessionRecorder:
             if self._active and self._raw_file_obj is not None:
                 t_rel = max(0.0, now - self._cur_t0_mono)
                 b_start = self._cur_iq_bytes_written
-                self._raw_file_obj.write(raw_bytes)
+                try:
+                    self._raw_file_obj.write(raw_bytes)
+                except OSError:
+                    return
                 self._cur_iq_bytes_written += len(raw_bytes)
                 self._append_segment(
                     self._cur_segments, t_rel, b_start, len(raw_bytes), iq_sr, rec_center, state_snap
                 )
             elif self.pre_record_enabled:
                 self._iq_ring.append(_IQRingItem(now, raw_bytes, rec_center, iq_sr, dict(state_snap)))
+                self._iq_ring_bytes += len(raw_bytes)
                 self._trim_rings_locked(now)
 
     def push_audio(self, audio_f32: np.ndarray) -> None:
@@ -414,6 +424,7 @@ class SessionRecorder:
                 self._cur_audio_frames_written += n_frames
             elif self.pre_record_enabled:
                 self._audio_ring.append(_AudioRingItem(now, pcm, n_frames))
+                self._audio_ring_bytes += len(pcm)
                 self._trim_rings_locked(now)
 
     # ------------------------------------------------------------------
@@ -635,7 +646,8 @@ class SessionRecorder:
 
         if self._raw_file_obj is not None:
             try:
-                self._write_sdrraw_footer(self._raw_file_obj, meta, self._cur_iq_bytes_written)
+                actual_iq_bytes = max(0, int(self._raw_file_obj.tell()) - HEADER_SIZE)
+                self._write_sdrraw_footer(self._raw_file_obj, meta, actual_iq_bytes)
                 self._raw_file_obj.close()
             except Exception:
                 pass
@@ -1047,6 +1059,7 @@ class SessionRecorder:
             "denoise_strength": round(eff_strength, 3),
             "duration_sec": round(n_frames / 48_000.0, 2),
             "audio_url": f"/api/recordings/preview/{out_name}?t={int(time.time() * 1000)}",
+            "file_path": os.path.abspath(out_path),
         }
         self.store.set_session_preview(sid, result)
         return result

@@ -18,6 +18,8 @@ export const appHooks = {
 export const state = {
   activePage: "live",
   device_connected: false,
+  reconnecting: false,
+  device_error: null,
   center_hz: 100000000,
   tuned_hz: 100000000,
   vfo_offset_hz: 0,
@@ -34,6 +36,8 @@ export const state = {
   modes: [],
   volume: 0.8,
   muted: false,
+  audio_epoch: 0,
+  audioLocalLockUntil: 0,
   squelch_db: null,
   last_sql_val: -62,
   squelch_open: true,

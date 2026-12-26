@@ -9,9 +9,10 @@
 # 安装后在 Web 界面「✨ AI 降噪」中按需从网络下载对应权重文件即可。
 #
 # 系统依赖（非 pip 包，一般 Linux 桌面版已自带）:
-#   - 音频输出（三选一）: PipeWire (pw-cat) / PulseAudio (paplay) / ALSA (aplay)
+#   - 音频输出: 纯 Web Audio 实时流（浏览器发声，服务端零声卡依赖）
 #   - SDR 驱动: 项目已内置 x86_64 版 RTL-SDR Blog V4 驱动 (lib/librtlsdr.so.0)，
 #     其它架构（如 ARM/树莓派）可安装系统包: sudo apt install librtlsdr0
+#     （RTL-SDR Blog V4 需官方 rtl-sdr-blog 分支驱动以支持 <24 MHz HF 上变频）
 
 # === 核心依赖（必需）===
 numpy>=1.26

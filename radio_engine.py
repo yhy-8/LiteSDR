@@ -1,5 +1,5 @@
 """Real-time SDR Radio Engine coordinating hardware IQ capture, DSP demodulation,
-dedicated asynchronous RTX 4060 GPU audio purification worker (zero-stutter),
+dedicated asynchronous GPU/CPU audio purification worker (zero-stutter),
 synchronized dual-stream (.wav + .sdrraw) pre-record / continuous recording,
 high-res 4096-bin FFT streaming, manual pause, and mutually-exclusive cyclic monitoring.
 """
@@ -16,11 +16,11 @@ from typing import Any, Optional
 
 import numpy as np
 
-from audio_out import AudioOutput
+from audio_stream import AUDIO_CHANNELS, AUDIO_RATE_HZ, AudioStreamHub
 from band_scanner import compute_max_hold_psd_db, estimate_adaptive_bandwidth, sweep_rf_band
 from bandplan import BANDPLAN_CATEGORIES, get_bandplan_segments
 from bookmarks import BAND_PRESETS, BookmarkStore
-from dsp import MODE_SPECS, MODES, Demodulator, SpectrumAnalyzer
+from dsp import MODE_SPECS, MODES, Demodulator, SpectrumAnalyzer, StatefulLinearResampler
 from gpu_ai import AIModelUnavailableError, DENOISE_PROFILES, GPUNeuralEngine
 from recording_store import WF_DB_MAX, WF_DB_MIN
 from sdr_device import BaseSDRDevice, DeviceInfo, SDRDeviceError, open_sdr
@@ -33,9 +33,6 @@ FFT_SIZE = 4096
 DB_MIN = WF_DB_MIN
 DB_MAX = WF_DB_MAX
 
-AUDIO_RATE_HZ = 48_000
-AUDIO_CHANNELS = 2
-AUDIO_LATENCY_MS = 60
 IQ_CHUNK_SAMPLES = 32768
 DEFAULT_FLOOR_DB = -90.0
 UNCHANGED = "UNCHANGED"
@@ -46,7 +43,6 @@ VFO_MAX_OFFSET_RATIO = 0.44
 SSE_MIN_FRAME_INTERVAL = 0.044
 SWEEP_FRAME_INTERVAL = 0.035
 
-_VALID_WEB_PAGES = ("live", "sentinel", "replay")
 _ALLOWED_UI_SETTINGS = frozenset(
     {"db_view_min", "db_view_max", "scan_start", "scan_end", "scan_step_khz", "scan_snr", "bandplan_enabled"}
 )
@@ -84,18 +80,22 @@ class RadioEngine:
         sample_rate_hz: Optional[int] = None,
         freq_hz: Optional[int] = None,
         mode: Optional[str] = None,
-        enable_audio: bool = True,
-        require_web_client: bool = False,
         recordings_dir: Optional[str] = None,
         sentinel_dir: Optional[str] = None,
         bookmarks_path: Optional[str] = None,
         settings_path: Optional[str] = None,
         persist_settings: bool = True,
+        autostart_sentinel: bool = False,
+        auto_reconnect: bool = True,
+        reconnect_backoff_sec: tuple[float, ...] = (2.0, 4.0, 8.0, 15.0, 30.0),
+        rx_stall_timeout_sec: float = 10.0,
     ) -> None:
         self.backend_req = backend
         self.device_req = device
-        self.enable_audio = bool(enable_audio)
-        self.require_web_client = bool(require_web_client)
+        self.autostart_sentinel = bool(autostart_sentinel)
+        self.auto_reconnect_on_drop = bool(auto_reconnect)
+        self._reconnect_backoff_sec = tuple(max(0.01, float(x)) for x in reconnect_backoff_sec) or (2.0,)
+        self._rx_stall_timeout_sec = max(0.2, float(rx_stall_timeout_sec))
         base_dir = os.path.dirname(os.path.abspath(__file__))
         self.recordings_dir = recordings_dir or os.path.join(base_dir, "recordings")
 
@@ -125,12 +125,13 @@ class RadioEngine:
                 self.demod.set_bandwidth(int(t_cfg["bandwidth_hz"]))
             except (TypeError, ValueError):
                 pass
-        self.demod.volume = max(0.0, min(2.0, float(a_cfg.get("volume", 0.8))))
-        self.demod.muted = bool(a_cfg.get("muted", False))
+        self.volume: float = max(0.0, min(2.0, float(a_cfg.get("volume", 0.8))))
+        self.muted: bool = bool(a_cfg.get("muted", False))
         self.demod.squelch_db = None if a_cfg.get("squelch_db") is None else float(a_cfg["squelch_db"])
 
         self.spectrum = SpectrumAnalyzer(fft_size=init_fft, avg_alpha=0.38)
-        self.audio = AudioOutput(sample_rate=AUDIO_RATE_HZ, channels=AUDIO_CHANNELS, latency_ms=AUDIO_LATENCY_MS)
+        self.audio_hub = AudioStreamHub(sample_rate=AUDIO_RATE_HZ, channels=AUDIO_CHANNELS)
+        self._live_resampler = StatefulLinearResampler()
         self.session_recorder = SessionRecorder(self.recordings_dir, audio_rate=AUDIO_RATE_HZ, channels=1)
         self.session_recorder.configure(
             pre_record_enabled=rec_cfg.get("pre_record_enabled", True),
@@ -194,9 +195,16 @@ class RadioEngine:
         self._error: Optional[str] = None
         self._device_error: Optional[str] = None
 
+        self._rx_wake_evt = threading.Event()
+        self._reconnect_requested: bool = False
+        self._reconnecting: bool = False
+        self._reconnect_count: int = 0
+        self._last_reconnect_at: Optional[str] = None
+        self._resume_sentinel_after_reconnect: bool = False
+
         self._subs_lock = threading.Lock()
         self._subscribers: set[queue.Queue] = set()
-        self._web_clients: dict[str, str] = {}  # client_id -> active page ("live" | "sentinel" | "replay")
+        self._sse_closed: bool = False
         self._last_spectrum_db: np.ndarray = np.full(init_fft, DEFAULT_FLOOR_DB, dtype=np.float32)
         self._recent_iq: deque[np.ndarray] = deque(maxlen=4)
         self._last_frame_ts: float = 0.0
@@ -241,14 +249,14 @@ class RadioEngine:
 
     def _reset_audio_pipeline(self, *, flush_output: bool = True, reset_ai: bool = True) -> None:
         self._drain_audio_in_q()
+        with self._state_lock:
+            self._live_resampler.reset()
         if flush_output:
-            self._flush_audio_outputs()
+            self.audio_hub.flush()
         if reset_ai:
             self.ai.reset_live_state()
 
     def _start_workers(self) -> None:
-        if self.enable_audio:
-            self.audio.start()
         if self._audio_worker is None or not self._audio_worker.is_alive():
             self._audio_worker = threading.Thread(target=self._audio_worker_loop, name="sdr-gpu-audio", daemon=True)
             self._audio_worker.start()
@@ -295,6 +303,7 @@ class RadioEngine:
             self.info = info
             actual_sr = sdr.sample_rate_hz
             self.demod.set_sample_rate(actual_sr)
+            self._live_resampler.reset()
             self.tuned_freq_hz = sdr.center_freq_hz
             self.demod.set_vfo_offset(0.0)
             self.spectrum.reset()
@@ -317,32 +326,146 @@ class RadioEngine:
 
         self._running = True
         self._paused = False
+        self._rx_wake_evt.clear()
+        with self._subs_lock:
+            self._sse_closed = False
+        self.audio_hub.reopen()
         if connected:
+            self._reconnecting = False
+            self._reconnect_requested = False
+            self._start_workers()
+            if self.autostart_sentinel:
+                try:
+                    self.sentinel.start()
+                except (ValueError, RuntimeError) as exc:
+                    self._error = f"自动启动循环监听失败: {exc}"
+        elif self.auto_reconnect_on_drop:
+            with self._state_lock:
+                self._reconnecting = True
+                self._reconnect_requested = False
+                self._resume_sentinel_after_reconnect = bool(self.autostart_sentinel)
+                if not self._device_error:
+                    self._device_error = "等待 RTL-SDR 设备上线"
             self._start_workers()
         if self.ai.available:
             self.ai.preload_async(active_profile=self.ai_denoise_profile)
         return connected
 
+    def _notify_iq_streams_eof(self) -> None:
+        with self._iq_streams_lock:
+            for q in list(self._iq_streams):
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
+
+    def report_sdr_io_error(self, exc: Exception) -> None:
+        """Signal the single `sdr-rx` hardware loop to tear down and reconnect with backoff."""
+        if not self._running or not self.auto_reconnect_on_drop:
+            return
+        self._notify_iq_streams_eof()
+        with self._state_lock:
+            self._reconnect_requested = True
+            self._reconnecting = True
+            self._device_error = f"USB 断流，正在自动重连: {exc}"
+            if self.sentinel.running or self.autostart_sentinel:
+                self._resume_sentinel_after_reconnect = True
+        self._rx_wake_evt.set()
+
+    def _handle_reconnect_cycle(self) -> None:
+        """Single-threaded hardware teardown & backoff reconnect executed exclusively inside `sdr-rx`."""
+        if self.sentinel.running:
+            with self._state_lock:
+                self._resume_sentinel_after_reconnect = True
+            try:
+                self.sentinel.stop(restore_manual=False)
+            except Exception:
+                pass
+
+        with self._hw_lock:
+            old_sdr = self.sdr
+            with self._state_lock:
+                self.sdr = None
+                self.info = None
+                self._reconnect_requested = False
+                self._reconnecting = True
+            if old_sdr is not None:
+                try:
+                    old_sdr.close()
+                except Exception:
+                    pass
+        self._publish_frame(self._last_spectrum_db, force=True)
+
+        attempt = 0
+        while self._running and self.sdr is None:
+            delay = self._reconnect_backoff_sec[min(attempt, len(self._reconnect_backoff_sec) - 1)]
+            self._rx_wake_evt.clear()
+            if not self._running or self.sdr is not None:
+                break
+            self._rx_wake_evt.wait(delay)
+            if not self._running or self.sdr is not None:
+                break
+            attempt += 1
+            try:
+                with self._hw_lock:
+                    if self.sdr is None:
+                        self._open_and_init_sdr()
+            except Exception as exc:
+                self._device_error = f"自动重连失败 (第 {attempt} 次): {exc}"
+                self._publish_frame(self._last_spectrum_db, force=True)
+                continue
+
+            with self._state_lock:
+                self._reconnecting = False
+                self._reconnect_requested = False
+                self._reconnect_count += 1
+                self._last_reconnect_at = time.strftime("%Y-%m-%d %H:%M:%S")
+                should_resume = self._resume_sentinel_after_reconnect
+                self._resume_sentinel_after_reconnect = False
+                self._paused = False
+            if should_resume and self._running and not self.sentinel.running:
+                try:
+                    self.sentinel.start()
+                except (ValueError, RuntimeError) as exc:
+                    self._error = f"重连后恢复循环监听失败: {exc}"
+            self._publish_frame(self._last_spectrum_db, force=True)
+            return
+
+        with self._state_lock:
+            if not self._running or self.sdr is not None:
+                self._reconnecting = False
+                self._reconnect_requested = False
+        self._publish_frame(self._last_spectrum_db, force=True)
+
     def reconnect_device(self) -> dict[str, Any]:
-        """Attempt to detect and attach an RTL-SDR device while the Web server is already running."""
+        """Attempt to detect and attach an RTL-SDR device immediately while the server is running."""
         if self.sdr is not None:
-            return self.get_state()
+            return self.get_state(include_static=False, include_modes=False)
         with self._hw_lock:
             if self.sdr is not None:
-                return self.get_state()
+                return self.get_state(include_static=False, include_modes=False)
             try:
                 self._open_and_init_sdr()
             except SDRDeviceError as exc:
                 self._device_error = str(exc)
                 raise
-            self._paused = False
-            self._start_workers()
-        return self.get_state()
+            with self._state_lock:
+                self._paused = False
+                self._reconnecting = False
+                self._reconnect_requested = False
+                self._resume_sentinel_after_reconnect = False
+                self._last_reconnect_at = time.strftime("%Y-%m-%d %H:%M:%S")
+            if self._running:
+                self._start_workers()
+                self._rx_wake_evt.set()
+        self._publish_frame(self._last_spectrum_db, force=True)
+        return self.get_state(include_static=False, include_modes=False)
 
     def stop(self) -> None:
+        self._running = False
+        self._rx_wake_evt.set()
         self.sentinel.stop(restore_manual=False)
         self.session_recorder.stop_continuous()
-        self._running = False
         self._paused = False
         _put_drop_oldest(self._audio_in_q, None)
         with self._iq_streams_lock:
@@ -361,63 +484,44 @@ class RadioEngine:
         if self._health_worker is not None:
             self._health_worker.join(timeout=1.5)
             self._health_worker = None
-        self.audio.stop()
+        self.audio_hub.close_all()
         with self._hw_lock, self._state_lock:
             if self.sdr is not None:
                 self.sdr.close()
                 self.sdr = None
+        for store in (self.sentinel.store, self.session_recorder.store):
+            try:
+                store.checkpoint_wal("TRUNCATE")
+            except Exception:
+                pass
         with self._subs_lock:
+            self._sse_closed = True
             for q in list(self._subscribers):
                 try:
                     q.put_nowait(None)
                 except queue.Full:
                     pass
-            self._web_clients.clear()
+            self._subscribers.clear()
 
     def subscribe(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=4)
         with self._subs_lock:
-            self._subscribers.add(q)
+            if self._sse_closed:
+                q.put_nowait(None)
+            else:
+                self._subscribers.add(q)
         return q
 
     def unsubscribe(self, q: queue.Queue) -> None:
         with self._subs_lock:
             self._subscribers.discard(q)
 
-    def _update_web_client(self, client_id: str, *, page: Optional[str] = None, remove: bool = False, flush_if_muted: bool = False) -> None:
-        cid = str(client_id)
+    def _has_sse_subscribers(self) -> bool:
         with self._subs_lock:
-            if remove:
-                self._web_clients.pop(cid, None)
-            else:
-                norm = page if page in _VALID_WEB_PAGES else "live"
-                self._web_clients[cid] = norm
-            active_src = "sentinel" if self.sentinel.running else "live"
-            allowed = (not self.require_web_client) or (active_src in self._web_clients.values())
-        if flush_if_muted and not allowed:
-            self._flush_audio_outputs()
-
-    def register_web_client(self, client_id: str, page: str = "live") -> None:
-        self._update_web_client(client_id, page=page, flush_if_muted=False)
-
-    def set_web_client_page(self, client_id: str, page: str) -> None:
-        self._update_web_client(client_id, page=page, flush_if_muted=True)
-
-    def unregister_web_client(self, client_id: str) -> None:
-        self._update_web_client(client_id, remove=True, flush_if_muted=True)
-
-    def _is_web_audio_allowed(self, source: str) -> bool:
-        if not self.require_web_client:
-            return True
-        with self._subs_lock:
-            return source in self._web_clients.values()
-
-    def _flush_audio_outputs(self) -> None:
-        if self.enable_audio:
-            self.audio.flush()
+            return bool(self._subscribers)
 
     # ------------------------------------------------------------------
-    # Dedicated Async GPU Audio Worker (Zero-Stutter!)
+    # Dedicated Async GPU Audio Worker (Zero-Stutter Pure Web Audio!)
     # ------------------------------------------------------------------
     def _sentinel_audio_allowed(self) -> bool:
         return bool(
@@ -425,29 +529,13 @@ class RadioEngine:
             and self.sentinel.phase == "recording"
             and self.sentinel.monitor_audio
             and (not self._scanning)
+            and self.audio_hub.has_listeners("sentinel")
         )
 
     def _should_deliver_audio(self, is_sentinel: bool) -> bool:
         if is_sentinel:
             return self._sentinel_audio_allowed()
         return (not self._paused) and (not self.sentinel.running)
-
-    def _apply_master_gain(self, audio_f32: np.ndarray) -> tuple[np.ndarray, bool]:
-        """Apply top-level volume/mute so live playback and original .wav recordings match what the user hears."""
-        vol = float(self.demod.volume)
-        if self.demod.muted or vol <= 0.0:
-            return np.zeros_like(audio_f32), False
-        if abs(vol - 1.0) > 1e-3:
-            return np.tanh(audio_f32 * vol).astype(np.float32, copy=False), True
-        return audio_f32, True
-
-    def _emit_audio_slice(self, heard_chunk: np.ndarray, is_sentinel: bool, audible: bool) -> None:
-        if not self.enable_audio or not audible or heard_chunk.size == 0:
-            return
-        src = "sentinel" if is_sentinel else "live"
-        if not self._is_web_audio_allowed(src):
-            return
-        self.audio.write(heard_chunk)
 
     def _audio_worker_loop(self) -> None:
         while self._running:
@@ -470,15 +558,12 @@ class RadioEngine:
                 if audio_out.size == 0 or not self._should_deliver_audio(is_sentinel):
                     continue
 
-                heard_audio, audible = self._apply_master_gain(audio_out)
-
                 if not is_sentinel:
-                    # Feed synced session recorder with the exact heard audio (post-denoise & top-level volume)
-                    self.session_recorder.push_audio(heard_audio)
-
-                # Hand off directly to AudioOutput's continuous-paced jitter buffer
-                if self.enable_audio:
-                    self._emit_audio_slice(heard_audio, is_sentinel, audible)
+                    # Feed clean unity-gain audio (post-denoise) so browser volume/mute never corrupts .wav files
+                    self.session_recorder.push_audio(audio_out)
+                    self.audio_hub.publish("live", audio_out)
+                else:
+                    self.audio_hub.publish("sentinel", audio_out)
             except Exception as exc:
                 self._error = f"音频处理异常: {exc}"
 
@@ -493,7 +578,7 @@ class RadioEngine:
             time.sleep(0.32)
             if not self._running:
                 break
-            if self.sdr is None or self._scanning or self.sentinel.running:
+            if self.sdr is None or self._scanning or self.sentinel.running or not self._has_sse_subscribers():
                 if self._latest_health is not None:
                     self._reset_health_tracker()
                 continue
@@ -543,23 +628,20 @@ class RadioEngine:
         self._reset_audio_pipeline(flush_output=True, reset_ai=True)
 
     def _enter_idle_standby_if_paused(self) -> None:
-        """Power down SDR hardware & audio backend while live reception is paused and Sentinel is idle."""
+        """Power down SDR hardware while live reception is paused and Sentinel is idle."""
         with self._hw_lock:
             with self._state_lock:
                 should_sleep = self._paused and not self.sentinel.running and not self._scanning
             if not should_sleep:
                 return
-            if self.enable_audio:
-                self.audio.stop()
+            self.audio_hub.flush()
             if self.sdr is not None:
                 self.sdr.enter_standby()
 
     def _wake_from_standby_locked(self) -> None:
-        """Wake SDR hardware and audio backend from standby (caller MUST hold `_hw_lock`)."""
+        """Wake SDR hardware from standby (caller MUST hold `_hw_lock`)."""
         if self.sdr is not None and self.sdr.is_standby:
             self.sdr.exit_standby()
-        if self.enable_audio:
-            self.audio.start()
 
     def on_sentinel_start(self) -> None:
         with self._hw_lock:
@@ -617,15 +699,16 @@ class RadioEngine:
         tuned_override: Optional[int] = None,
         sr_override: Optional[int] = None,
         min_interval: float = SSE_MIN_FRAME_INTERVAL,
+        force: bool = False,
     ) -> None:
         now = time.monotonic()
         with self._subs_lock:
             if not self._subscribers:
                 return
-            if now - self._last_frame_ts < min_interval:
+            if not force and now - self._last_frame_ts < min_interval:
                 return
             dt = now - self._last_frame_ts
-            if dt > 0 and self._last_frame_ts > 0:
+            if dt > 0 and self._last_frame_ts > 0 and not force:
                 self._fps = 0.85 * self._fps + 0.15 * (1.0 / dt)
             self._last_frame_ts = now
             fps_val = round(self._fps, 1)
@@ -654,6 +737,14 @@ class RadioEngine:
                 "signal_db": round(float(self.demod.signal_db), 1),
                 "squelch_db": self.demod.squelch_db,
                 "squelch_open": bool(self.demod.squelch_open),
+                "volume": round(float(self.volume), 2),
+                "muted": bool(self.muted),
+                "audio_epoch": self.audio_hub.epoch,
+                "audio_clients": self.audio_hub.listener_count(),
+                "device_connected": self.sdr is not None,
+                "reconnecting": self._reconnecting,
+                "reconnect_count": self._reconnect_count,
+                "device_error": self._device_error,
                 "recording": rec_active,
                 "rec_sec": rec_sec,
                 "rec_status": rec_st,
@@ -683,25 +774,37 @@ class RadioEngine:
                 _put_drop_oldest(q, frame)
 
     def _rx_loop(self) -> None:
-        assert self.sdr is not None
-        try:
-            with self._hw_lock:
-                if (
-                    self.sdr is not None
-                    and not self._scanning
-                    and not (self._paused and not self.sentinel.running)
-                    and not self.sdr.is_standby
-                ):
-                    self.sdr.read_iq(IQ_CHUNK_SAMPLES)
-        except Exception as exc:
-            self._error = str(exc)
-            time.sleep(0.1)
+        if self.sdr is not None:
+            try:
+                with self._hw_lock:
+                    if (
+                        self.sdr is not None
+                        and not self._scanning
+                        and not (self._paused and not self.sentinel.running)
+                        and not self.sdr.is_standby
+                    ):
+                        self.sdr.read_iq(IQ_CHUNK_SAMPLES)
+            except Exception as exc:
+                self._error = str(exc)
+                time.sleep(0.1)
+
+        error_streak = 0
+        last_valid_iq_mono = time.monotonic()
 
         while self._running:
+            if self.sdr is None or self._reconnect_requested:
+                if not self.auto_reconnect_on_drop:
+                    break
+                self._handle_reconnect_cycle()
+                error_streak = 0
+                last_valid_iq_mono = time.monotonic()
+                continue
             if self._scanning:
+                last_valid_iq_mono = time.monotonic()
                 time.sleep(0.025)
                 continue
             if self._paused and not self.sentinel.running:
+                last_valid_iq_mono = time.monotonic()
                 time.sleep(0.05)
                 continue
 
@@ -709,22 +812,43 @@ class RadioEngine:
             try:
                 with self._hw_lock:
                     if self.sdr is None or not self._running:
-                        break
+                        continue
                     if self._scanning or (self._paused and not self.sentinel.running) or self.sdr.is_standby:
                         standby_skip = True
                     else:
                         iq = self.sdr.read_iq(IQ_CHUNK_SAMPLES)
+            except (SDRDeviceError, OSError) as exc:
+                self._error = str(exc)
+                error_streak += 1
+                if self.auto_reconnect_on_drop and error_streak >= 3:
+                    self.report_sdr_io_error(exc)
+                    continue
+                time.sleep(0.1)
+                continue
             except Exception as exc:
                 self._error = str(exc)
                 time.sleep(0.1)
                 continue
 
             if standby_skip:
+                last_valid_iq_mono = time.monotonic()
                 time.sleep(0.025)
                 continue
 
             if iq.size == 0:
+                if (
+                    self.auto_reconnect_on_drop
+                    and (time.monotonic() - last_valid_iq_mono) >= self._rx_stall_timeout_sec
+                ):
+                    self.report_sdr_io_error(
+                        SDRDeviceError(f"USB IQ 流静默超时 ({self._rx_stall_timeout_sec:.1f}s 无数据)")
+                    )
+                    continue
+                time.sleep(0.05)
                 continue
+
+            error_streak = 0
+            last_valid_iq_mono = time.monotonic()
 
             # Feed continuous raw IQ stream subscribers (used by Sentinel recording)
             if self._iq_streams:
@@ -737,13 +861,22 @@ class RadioEngine:
 
             sentinel_active = self.sentinel.running
             sentinel_listen = self._sentinel_audio_allowed()
-            need_rec_snap = (not sentinel_active) and (not self._paused)
+            has_sse = self._has_sse_subscribers()
+            live_audio_needed = (not self._paused) and (not sentinel_active) and (
+                self.audio_hub.has_listeners("live") or self.session_recorder.needs_audio
+            )
+            need_rec_snap = (not sentinel_active) and (not self._paused) and self.session_recorder.needs_audio
+            need_spectrum = has_sse or (sentinel_active and self.sentinel.watch_mode != "patrol")
+            need_live_demod = live_audio_needed or has_sse
             state_snap: Optional[dict[str, Any]] = None
             health_bb: Optional[tuple[np.ndarray, float, int, str]] = None
             with self._state_lock:
                 self._recent_iq.append(iq)
-                spec_db = self.spectrum.update(iq)
-                self._last_spectrum_db = spec_db
+                if need_spectrum:
+                    spec_db = self.spectrum.update(iq)
+                    self._last_spectrum_db = spec_db
+                else:
+                    spec_db = self._last_spectrum_db
                 if need_rec_snap:
                     state_snap = {
                         "center_hz": self.sdr.center_freq_hz if self.sdr else self.tuned_freq_hz,
@@ -762,7 +895,7 @@ class RadioEngine:
                     else:
                         audio_f32 = np.empty(0, dtype=np.float32)
                         use_denoise = False
-                else:
+                elif need_live_demod:
                     audio_f32 = self.demod.process(iq)
                     use_denoise = self.ai_denoise_enabled and self.demod.squelch_open
                     if not self._paused and self.demod.last_baseband_iq is not None:
@@ -772,6 +905,13 @@ class RadioEngine:
                             int(self.tuned_freq_hz),
                             str(self.demod.mode),
                         )
+                else:
+                    audio_f32 = np.empty(0, dtype=np.float32)
+                    use_denoise = False
+                if audio_f32.size > 0 and abs(self.demod.actual_audio_rate_hz - AUDIO_RATE_HZ) > 1.0:
+                    audio_f32 = self._live_resampler.process(
+                        audio_f32, self.demod.actual_audio_rate_hz, float(AUDIO_RATE_HZ)
+                    )
                 denoise_strength = self.ai_denoise_strength
                 denoise_profile = self.ai_denoise_profile
 
@@ -783,15 +923,14 @@ class RadioEngine:
                 # Feed raw IQ + state snapshot into always-on pre-record / continuous recorder
                 self.session_recorder.push_iq(iq, state_snap)
 
-            if (not self._paused and not sentinel_active) or sentinel_listen:
-                # Hand audio off asynchronously to dedicated GPU audio worker (NEVER blocks USB RX!)
-                if audio_f32.size > 0:
-                    _put_drop_oldest(
-                        self._audio_in_q,
-                        (audio_f32, use_denoise, denoise_strength, denoise_profile, sentinel_active),
-                    )
+            if (live_audio_needed or sentinel_listen) and audio_f32.size > 0:
+                # Hand audio off asynchronously to dedicated audio/GPU worker (NEVER blocks USB RX!)
+                _put_drop_oldest(
+                    self._audio_in_q,
+                    (audio_f32, use_denoise, denoise_strength, denoise_profile, sentinel_active),
+                )
 
-            if not self._paused or sentinel_active:
+            if has_sse and (not self._paused or sentinel_active):
                 self._publish_frame(spec_db)
 
     # ------------------------------------------------------------------
@@ -808,7 +947,7 @@ class RadioEngine:
                 already_paused = self._paused
                 self._paused = True
             if already_paused:
-                return self.get_state()
+                return self.get_state(include_static=False, include_modes=False)
             # Per user design: pausing while continuously recording finalizes & auto-returns to pre-record
             if self.session_recorder.active:
                 saved_session = self.session_recorder.stop_continuous()
@@ -834,9 +973,9 @@ class RadioEngine:
                         self._recent_iq.clear()
                         self._paused = False
             if not need_wake:
-                return self.get_state()
+                return self.get_state(include_static=False, include_modes=False)
 
-        st = self.get_state()
+        st = self.get_state(include_static=False, include_modes=False)
         if saved_session is not None:
             st["saved_session"] = saved_session
         return st
@@ -849,7 +988,14 @@ class RadioEngine:
             self.tuned_freq_hz = int(freq_hz)
             self.demod.set_vfo_offset(float(vfo_offset_hz))
 
-    def tune_internal(self, freq_hz: int, recenter: bool = False, tune_mode: Optional[str] = None) -> dict[str, Any]:
+    def _tune_hw_and_vfo(
+        self,
+        freq_hz: int,
+        *,
+        recenter: bool = False,
+        tune_mode: Optional[str] = None,
+        reset_ai: bool = False,
+    ) -> int:
         self._require_sdr()
         assert self.sdr is not None and self.info is not None
         target = max(self.info.freq_min_hz, min(self.info.freq_max_hz, int(freq_hz)))
@@ -873,7 +1019,8 @@ class RadioEngine:
                     new_center = max(self.info.freq_min_hz, min(self.info.freq_max_hz, new_center))
 
         if vfo_only:
-            return self.get_state()
+            self._reset_audio_pipeline(flush_output=True, reset_ai=reset_ai)
+            return target
 
         with self._hw_lock:
             actual_center = self.sdr.set_center_freq(new_center)
@@ -885,14 +1032,52 @@ class RadioEngine:
             self.demod.set_vfo_offset(new_off)
             self.spectrum.reset()
             self._recent_iq.clear()
-        self._reset_audio_pipeline(flush_output=True, reset_ai=False)
-        return self.get_state()
+        self._reset_audio_pipeline(flush_output=True, reset_ai=reset_ai)
+        return target
 
-    def tune(self, freq_hz: int, recenter: bool = False, tune_mode: Optional[str] = None) -> dict[str, Any]:
+    def tune_internal(self, freq_hz: int, recenter: bool = False, tune_mode: Optional[str] = None) -> dict[str, Any]:
+        self._tune_hw_and_vfo(freq_hz, recenter=recenter, tune_mode=tune_mode, reset_ai=False)
+        return self.get_state(include_static=False, include_modes=False)
+
+    def tune(
+        self,
+        freq_hz: int,
+        recenter: bool = False,
+        tune_mode: Optional[str] = None,
+        mode: Optional[str] = None,
+        bandwidth_hz: Optional[int] = None,
+    ) -> dict[str, Any]:
+        self._require_sdr()
         self._require_manual_mode()
-        st = self.tune_internal(freq_hz, recenter=recenter, tune_mode=tune_mode)
-        self._save_settings("tuner", {"tuned_freq_hz": int(st["tuned_hz"])})
-        return st
+        tuner_patch: dict[str, Any] = {}
+        mode_changed = False
+        if mode is not None:
+            m = str(mode).upper()
+            if m not in MODE_SPECS:
+                raise ValueError(f"Unsupported mode: {mode}")
+            with self._state_lock:
+                self.demod.set_mode(m, bandwidth_hz=bandwidth_hz)
+                self.step_hz = MODE_SPECS[m].default_step_hz
+                tuner_patch.update({
+                    "mode": self.demod.mode,
+                    "bandwidth_hz": int(self.demod.bandwidth_hz),
+                    "step_hz": int(self.step_hz),
+                })
+            mode_changed = True
+        elif bandwidth_hz is not None:
+            with self._state_lock:
+                self.demod.set_bandwidth(int(bandwidth_hz))
+                tuner_patch["bandwidth_hz"] = int(self.demod.bandwidth_hz)
+
+        tuned_target = self._tune_hw_and_vfo(
+            freq_hz,
+            recenter=recenter,
+            tune_mode=tune_mode,
+            reset_ai=mode_changed,
+        )
+        tuner_patch["tuned_freq_hz"] = tuned_target
+        self._save_settings("tuner", tuner_patch)
+        return self.get_state(include_static=False, include_modes=False)
 
     def set_center_freq(self, center_hz: int, keep_vfo: bool = True, keep_relative_vfo: bool = False) -> dict[str, Any]:
         self._require_sdr()
@@ -921,7 +1106,7 @@ class RadioEngine:
             tuned_snap = int(self.tuned_freq_hz)
         self._reset_audio_pipeline(flush_output=True, reset_ai=False)
         self._save_settings("tuner", {"tuned_freq_hz": tuned_snap})
-        return self.get_state()
+        return self.get_state(include_static=False, include_modes=False)
 
     def set_mode(self, mode: str, bandwidth_hz: Optional[int] = None) -> dict[str, Any]:
         self._require_manual_mode()
@@ -936,8 +1121,9 @@ class RadioEngine:
                 "bandwidth_hz": int(self.demod.bandwidth_hz),
                 "step_hz": int(self.step_hz),
             }
+        self._reset_audio_pipeline(flush_output=True, reset_ai=True)
         self._save_settings("tuner", tuner_patch)
-        return self.get_state()
+        return self.get_state(include_static=False, include_modes=False)
 
     def set_bandwidth(self, bandwidth_hz: int) -> dict[str, Any]:
         self._require_manual_mode()
@@ -945,7 +1131,7 @@ class RadioEngine:
             self.demod.set_bandwidth(bandwidth_hz)
             bw_snap = int(self.demod.bandwidth_hz)
         self._save_settings("tuner", {"bandwidth_hz": bw_snap})
-        return self.get_state()
+        return self.get_state(include_static=False, include_modes=False)
 
     def auto_tune_bandwidth(self) -> dict[str, Any]:
         """Measure current tuned signal's occupied BW & adjacent-channel valleys and apply optimal filter BW."""
@@ -973,7 +1159,7 @@ class RadioEngine:
             bw_snap = int(self.demod.bandwidth_hz)
         est["bandwidth_hz"] = bw_snap
         self._save_settings("tuner", {"bandwidth_hz": bw_snap})
-        return {"state": self.get_state(), "adaptive": est}
+        return {"state": self.get_state(include_static=False, include_modes=False), "adaptive": est}
 
     def set_audio(
         self,
@@ -985,16 +1171,16 @@ class RadioEngine:
             self._require_manual_mode()
         with self._state_lock:
             if volume is not None:
-                self.demod.volume = max(0.0, min(2.0, float(volume)))
+                self.volume = max(0.0, min(2.0, float(volume)))
             if muted is not None:
-                self.demod.muted = bool(muted)
+                self.muted = bool(muted)
             if squelch_db != UNCHANGED:
                 self.demod.squelch_db = None if squelch_db is None else float(squelch_db)
-            vol_snap = round(float(self.demod.volume), 3)
-            muted_snap = bool(self.demod.muted)
+            vol_snap = round(float(self.volume), 3)
+            muted_snap = bool(self.muted)
             sql_snap = self.demod.squelch_db
         if muted_snap or vol_snap <= 0.0:
-            self._flush_audio_outputs()
+            self.audio_hub.flush()
         if self.sentinel.running:
             audio_patch: dict[str, Any] = {}
             if volume is not None:
@@ -1012,7 +1198,7 @@ class RadioEngine:
                     "squelch_db": sql_snap,
                 },
             )
-        return self.get_state()
+        return self.get_state(include_static=False, include_modes=False)
 
     def set_ai_denoise(
         self,
@@ -1047,7 +1233,7 @@ class RadioEngine:
         self._save_settings("ai", ai_patch)
         if ai_patch["denoise_enabled"] and self.ai.available:
             self.ai.preload_async(active_profile=ai_patch["denoise_profile"])
-        return self.get_state()
+        return self.get_state(include_static=False, include_modes=False)
 
     def configure_recording(
         self,
@@ -1071,7 +1257,7 @@ class RadioEngine:
                 "iq_bandwidth_hz": int(st["iq_bandwidth_hz"]),
             },
         )
-        return self.get_state()
+        return self.get_state(include_static=False, include_modes=False)
 
     def save_prerecord_session(self) -> dict[str, Any]:
         """Dump the rolling pre-record ring buffer into a dual-file session (allowed in manual or paused mode)."""
@@ -1085,7 +1271,7 @@ class RadioEngine:
         if self._paused:
             self.set_paused(False)
         self.session_recorder.start_continuous(include_prerecord=include_prerecord)
-        return self.get_state()
+        return self.get_state(include_static=False, include_modes=False)
 
     def stop_continuous_recording(self) -> Optional[dict[str, Any]]:
         """Finalize active continuous dual-file recording and resume rolling pre-record."""
@@ -1155,7 +1341,7 @@ class RadioEngine:
             iq_bandwidth_hz=int(rec_cfg.get("iq_bandwidth_hz", 0)),
         )
         self.sentinel.reset_settings()
-        return self.get_state()
+        return self.get_state(include_static=False, include_modes=True)
 
     def get_latest_spectrum(self) -> Optional[np.ndarray]:
         with self._state_lock:
@@ -1202,6 +1388,7 @@ class RadioEngine:
             with self._state_lock:
                 self._initial_sr = actual_sr
                 self.demod.set_sample_rate(actual_sr)
+                self._live_resampler.reset()
                 self.tuned_freq_hz = actual_c
                 self.demod.set_vfo_offset(0.0)
                 self.spectrum.reset()
@@ -1238,7 +1425,7 @@ class RadioEngine:
             }
         self._save_settings("hardware", hw_patch)
         self._save_settings("tuner", tuner_patch)
-        return self.get_state()
+        return self.get_state(include_static=False, include_modes=True)
 
     def _run_band_sweep(
         self,
@@ -1346,7 +1533,7 @@ class RadioEngine:
         )
         return merged
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self, *, include_static: bool = True, include_modes: bool = True) -> dict[str, Any]:
         # Gather subsystem states outside `_state_lock` to avoid stalling RX DSP or lock inversion
         rec_st = self.session_recorder.get_status()
         rec_active, rec_sec = self._recording_summary(rec_st)
@@ -1358,7 +1545,7 @@ class RadioEngine:
         with self._state_lock:
             info = self.info
             bw_min_hz, bw_max_hz = self.demod.bandwidth_bounds()
-            return {
+            out: dict[str, Any] = {
                 "center_hz": self.sdr.center_freq_hz if self.sdr else self.tuned_freq_hz,
                 "tuned_hz": self.tuned_freq_hz,
                 "vfo_offset_hz": round(self.demod.vfo_offset_hz, 1),
@@ -1370,22 +1557,11 @@ class RadioEngine:
                 "operating_mode": self.operating_mode,
                 "paused": self._paused,
                 "mode": self.demod.mode,
-                "modes": [
-                    {
-                        "name": m,
-                        "desc": MODE_SPECS[m].description,
-                        "default_bw_hz": MODE_SPECS[m].default_bw_hz,
-                        "default_step_hz": MODE_SPECS[m].default_step_hz,
-                        "min_bw_hz": self.demod.bandwidth_bounds(m)[0],
-                        "max_bw_hz": self.demod.bandwidth_bounds(m)[1],
-                    }
-                    for m in MODES
-                ],
                 "bandwidth_hz": self.demod.bandwidth_hz,
                 "bandwidth_min_hz": bw_min_hz,
                 "bandwidth_max_hz": bw_max_hz,
-                "volume": round(self.demod.volume, 2),
-                "muted": self.demod.muted,
+                "volume": round(float(self.volume), 2),
+                "muted": bool(self.muted),
                 "squelch_db": self.demod.squelch_db,
                 "squelch_open": self.demod.squelch_open,
                 "signal_db": round(float(self.demod.signal_db), 1),
@@ -1400,9 +1576,22 @@ class RadioEngine:
                 "gain_db": self.sdr.gain_db if self.sdr else None,
                 "if_bandwidth_hz": self.sdr.bandwidth_hz if self.sdr else None,
                 "ppm": self.sdr.ppm if self.sdr else 0.0,
-                "audio_backend": self.audio.backend_name if self.enable_audio else "disabled",
+                "audio_backend": "web",
+                "audio_rate_hz": AUDIO_RATE_HZ,
+                "audio_channels": AUDIO_CHANNELS,
+                "audio_clients": self.audio_hub.listener_count(),
+                "audio_epoch": self.audio_hub.epoch,
                 "device_connected": self.sdr is not None,
+                "reconnecting": self._reconnecting,
+                "reconnect_count": self._reconnect_count,
+                "last_reconnect_at": self._last_reconnect_at,
                 "device_error": self._device_error,
+                "paths": {
+                    "recordings_dir": os.path.abspath(self.recordings_dir),
+                    "sentinel_dir": os.path.abspath(self.sentinel.store.base_dir),
+                    "sentinel_raw_dir": os.path.abspath(self.sentinel.store.raw_dir),
+                    "sentinel_clips_dir": os.path.abspath(self.sentinel.store.clips_dir),
+                },
                 "device": {
                     "backend": info.backend,
                     "name": info.device_name,
@@ -1419,10 +1608,24 @@ class RadioEngine:
                 if info
                 else None,
                 "bookmarks": bms,
-                "band_presets": BAND_PRESETS,
-                "bandplan": get_bandplan_segments(ui_st.get("custom_bandplan")),
-                "bandplan_categories": BANDPLAN_CATEGORIES,
                 "signal_health": None if (self.sentinel.running or self.sdr is None) else self._latest_health,
                 "ui_settings": ui_st,
                 "error": self._error,
             }
+            if include_modes:
+                out["modes"] = [
+                    {
+                        "name": m,
+                        "desc": MODE_SPECS[m].description,
+                        "default_bw_hz": MODE_SPECS[m].default_bw_hz,
+                        "default_step_hz": MODE_SPECS[m].default_step_hz,
+                        "min_bw_hz": self.demod.bandwidth_bounds(m)[0],
+                        "max_bw_hz": self.demod.bandwidth_bounds(m)[1],
+                    }
+                    for m in MODES
+                ]
+            if include_static:
+                out["band_presets"] = BAND_PRESETS
+                out["bandplan"] = get_bandplan_segments(ui_st.get("custom_bandplan"))
+                out["bandplan_categories"] = BANDPLAN_CATEGORIES
+            return out

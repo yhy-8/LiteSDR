@@ -18,7 +18,6 @@ class WebApiTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._tmp = tempfile.TemporaryDirectory()
         cls.engine = RadioEngine(
-            enable_audio=False,
             recordings_dir=os.path.join(cls._tmp.name, "recordings"),
             sentinel_dir=os.path.join(cls._tmp.name, "sentinel_data"),
             bookmarks_path=os.path.join(cls._tmp.name, "bookmarks.json"),
@@ -58,6 +57,9 @@ class WebApiTest(unittest.TestCase):
         self.assertIn("application/json", ctype)
         data = json.loads(raw.decode("utf-8"))
         self.assertFalse(data["device_connected"])
+        self.assertEqual(data["audio_backend"], "web")
+        self.assertEqual(data["audio_rate_hz"], 48_000)
+        self.assertEqual(data["audio_channels"], 1)
         self.assertIn("bandplan", data)
         self.assertGreaterEqual(len(data["bandplan"]), 100)
         self.assertIn("bandplan_categories", data)
@@ -78,16 +80,19 @@ class WebApiTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("ui_settings", res)
 
-        # Legacy /api/record endpoint must be removed (404)
-        code, err = self._post_json("/api/record", {"action": "toggle"})
-        self.assertEqual(code, 404)
-        self.assertIn("error", err)
+        # Legacy /api/record and removed host-audio presence endpoints must return 404
+        for dead_ep in ("/api/record", "/api/ui/page", "/api/ui/disconnect"):
+            code, err = self._post_json(dead_ep, {"action": "toggle"})
+            self.assertEqual(code, 404, dead_ep)
+            self.assertIn("error", err)
 
     def test_static_frontend_assets_served(self) -> None:
         assets = [
             "/",
             "/styles.css",
             "/js/main.js",
+            "/js/audio.js",
+            "/js/pcm_worklet.js",
             "/js/live.js",
             "/js/live_canvas.js",
             "/js/sentinel.js",

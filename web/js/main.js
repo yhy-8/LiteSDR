@@ -4,7 +4,7 @@
  *   global keyboard shortcuts, window resize, and boot sequence.
  */
 
-import { getWebClientId, initAudioEvents, reportActivePage, syncAudioRouting } from "./audio.js";
+import { flushLiveAudio, initAudioEvents, syncAudioRouting } from "./audio.js";
 import {
   applyLiveState, applyLiveStreamHeader, applyLiveUiSettings, initLive,
   isLiveDragging, setMode, togglePause, tuneFreq, updateLiveSignalHealth,
@@ -23,13 +23,13 @@ import { $, api, appHooks, applyUiSettings, isSentinelActive, state, toast } fro
 import { applyTopbarState, initTopbar, syncTopbarStreamState } from "./topbar.js";
 
 let sentinelPollTimer = null;
+let stateResyncInFlight = false;
 
 function switchPage(pageName) {
   state.activePage = pageName;
   document.querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.page === pageName));
   document.querySelectorAll(".page").forEach((p) => p.classList.toggle("active", p.id === `page-${pageName}`));
   syncAudioRouting();
-  reportActivePage(pageName);
   clearInterval(sentinelPollTimer); sentinelPollTimer = null;
   if (pageName === "live") {
     requestAnimationFrame(() => resizeCanvases());
@@ -45,7 +45,11 @@ function switchPage(pageName) {
 
 function applyState(st) {
   const prevCenter = state.center_hz, prevSr = state.sample_rate_hz;
+  const prevEpoch = state.audio_epoch;
   Object.assign(state, st);
+  if (st.audio_epoch !== undefined && st.audio_epoch !== prevEpoch) {
+    flushLiveAudio();
+  }
   applyTopbarState();
   applyLiveState(st, prevCenter, prevSr);
   syncSentinelLiveBadges();
@@ -60,7 +64,33 @@ function applyStreamFrame(f) {
   state.vfo_offset_hz = f.vfo_offset_hz; state.sample_rate_hz = f.sample_rate_hz;
   state.fft_size = f.fft_size || state.fft_size; state.bandwidth_hz = f.bandwidth_hz;
   if (f.mode) state.mode = f.mode;
+  const prevPaused = !!state.paused;
+  const prevSentRun = isSentinelActive();
+  const prevSentPhase = state.sentinel ? (state.sentinel.phase || "idle") : "idle";
+  const prevSentMon = state.sentinel ? state.sentinel.monitor_audio !== false : true;
+  const prevDevConn = !!state.device_connected;
+  const prevReconn = !!state.reconnecting;
+  const prevVol = state.volume;
+  const prevMuted = !!state.muted;
+
+  if (f.device_connected !== undefined) state.device_connected = !!f.device_connected;
+  if (f.reconnecting !== undefined) state.reconnecting = !!f.reconnecting;
+  if (f.device_error !== undefined) state.device_error = f.device_error;
   state.signal_db = f.signal_db; state.squelch_open = f.squelch_open;
+  const allowRemoteAudioSync = performance.now() >= (state.audioLocalLockUntil || 0) && document.activeElement !== $("rngVol");
+  if (allowRemoteAudioSync) {
+    if (f.volume !== undefined && Math.abs(state.volume - Number(f.volume)) > 0.005) {
+      state.volume = Number(f.volume);
+      const pct = Math.round(state.volume * 100);
+      $("rngVol").value = String(pct);
+      $("valVol").textContent = `${pct}%`;
+    }
+    if (f.muted !== undefined) state.muted = !!f.muted;
+  }
+  if (f.audio_epoch !== undefined && f.audio_epoch !== state.audio_epoch) {
+    state.audio_epoch = f.audio_epoch;
+    flushLiveAudio();
+  }
   if (f.rec_status) state.rec_status = f.rec_status;
   state.paused = !!f.paused;
   state.ai_denoise = !!f.ai_denoise;
@@ -86,7 +116,7 @@ function applyStreamFrame(f) {
   state.latestSpecU8 = u8;
   state.latestSpecCenterHz = f.center_hz; state.latestSpecSr = f.sample_rate_hz;
   if (!state.autoRangedOnce) { state.autoRangedOnce = true; autoRangeSpec(false); }
-  if (!state.paused || isSentinelActive()) {
+  if (state.device_connected && (!state.paused || isSentinelActive())) {
     pushLiveWaterfallRow(u8, f.center_hz, f.sample_rate_hz, f.db_min, f.db_max);
     if (state.activePage === "sentinel") drawSentinelMiniSpectrum(u8, f.db_min, f.db_max);
   }
@@ -97,16 +127,35 @@ function applyStreamFrame(f) {
   updateRecordingStripUI();
   syncSentinelLiveBadges();
   syncTopbarStreamState();
+  if (prevDevConn !== !!state.device_connected || prevReconn !== !!state.reconnecting) {
+    applyTopbarState();
+    if (!prevDevConn && state.device_connected && !stateResyncInFlight) {
+      stateResyncInFlight = true;
+      api("/api/state?compact=1")
+        .then((st) => applyState(st))
+        .catch(() => {})
+        .finally(() => { stateResyncInFlight = false; });
+    }
+  }
+  const audioRouteChanged = (
+    prevPaused !== !!state.paused
+    || prevSentRun !== isSentinelActive()
+    || prevSentPhase !== (state.sentinel ? (state.sentinel.phase || "idle") : "idle")
+    || prevSentMon !== (state.sentinel ? state.sentinel.monitor_audio !== false : true)
+    || prevDevConn !== !!state.device_connected
+    || Math.abs(prevVol - state.volume) > 0.005
+    || prevMuted !== !!state.muted
+  );
+  if (audioRouteChanged) syncAudioRouting();
   applySentinelStreamStatus(f);
   applyLiveStreamHeader(f, draggingLive);
 }
 
 function connectStream() {
-  const url = `/api/stream?client_id=${encodeURIComponent(getWebClientId())}&page=${encodeURIComponent(state.activePage)}`;
-  const es = new EventSource(url);
+  const es = new EventSource("/api/stream");
   es.onopen = () => {
     $("connDot").classList.remove("offline");
-    reportActivePage(state.activePage);
+    syncAudioRouting();
   };
   es.onerror = () => $("connDot").classList.add("offline");
   es.onmessage = (ev) => {

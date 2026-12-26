@@ -200,6 +200,7 @@ def sweep_rf_band(
     if cur_center > hi:
         cur_center = (lo + hi) // 2
 
+    empty_streak = 0
     try:
         while True:
             if should_abort is not None and should_abort():
@@ -208,6 +209,15 @@ def sweep_rf_band(
             last_center = cur_center
             sdr.read_iq(32768)
             iq = sdr.read_iq(32768)
+
+            if iq.size == 0:
+                empty_streak += 1
+                if empty_streak >= 3:
+                    from sdr_device import SDRDeviceError
+
+                    raise SDRDeviceError("USB 巡逻扫频静默超时 (连续空读)")
+            else:
+                empty_streak = 0
 
             if iq.size >= fft_n:
                 db = _compute_window_psd_db(iq, fft_n, bin_hz, smooth_hz=smooth_hz)

@@ -268,8 +268,12 @@ function renderBookmarks(list) {
         return;
       }
       try {
-        await api("/api/mode", { mode: bm.mode, bandwidth_hz: bm.bandwidth_hz || undefined });
-        appHooks.applyState(await api("/api/tune", { freq_hz: bm.freq_hz, recenter: true }));
+        appHooks.applyState(await api("/api/tune", {
+          freq_hz: bm.freq_hz,
+          recenter: true,
+          mode: bm.mode,
+          bandwidth_hz: bm.bandwidth_hz || undefined,
+        }));
         closeDrawers(); toast(`已调至 ${bm.name}`);
       } catch (e) { toast(e.message); }
     };
@@ -399,8 +403,7 @@ export function applyLiveState(st, prevCenter, prevSr) {
         el.innerHTML = `${escapeHtml(p.label)} <span class="meta">${(p.start_hz / 1e6).toFixed(p.start_hz < 10e6 ? 2 : 0)}-${(p.end_hz / 1e6).toFixed(p.end_hz < 10e6 ? 2 : 0)}M ${escapeHtml(p.mode)}</span>`;
         el.onclick = async () => {
           try {
-            await api("/api/mode", { mode: p.mode });
-            appHooks.applyState(await api("/api/tune", { freq_hz: p.default_hz, recenter: true }));
+            appHooks.applyState(await api("/api/tune", { freq_hz: p.default_hz, recenter: true, mode: p.mode }));
             $("scanStart").value = (p.start_hz / 1e6).toFixed(2);
             $("scanEnd").value = (p.end_hz / 1e6).toFixed(2);
             $("scanStep").value = String(Math.max(5, Math.round(p.step_hz / 1000)));

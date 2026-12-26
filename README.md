@@ -2,7 +2,7 @@
 
 轻量级 Linux RTL-SDR 工作台。
 
-专为 Linux 设计的轻量 RTL-SDR 无线电 Web 工作台：**零冗余插件、低延迟、开箱即用**。内置支持 **RTL-SDR Blog V4 (R828D)** 及主流调谐芯片的 `librtlsdr 2.0.2`，同时兼容 Linux 内核 `rtl2832_sdr` (`/dev/swradio0`)，音频通过 PipeWire (`pw-cat --raw`) 低延迟直出；未插入 SDR 时也可离线启动，用于浏览归档与离线解调复现。
+专为 Linux 设计的轻量 RTL-SDR 无线电 Web 工作台：**零冗余插件、纯网页低延迟出声、开箱即用**。内置支持 **RTL-SDR Blog V4 (R828D)** 及主流调谐芯片的 `librtlsdr 2.0.2`，同时兼容 Linux 内核 `rtl2832_sdr` (`/dev/swradio0`)；音频通过纯 Web Audio 实时 PCM 流（`/api/audio/stream`）直达浏览器，**服务端完全不依赖本机声卡或 PipeWire/ALSA**，局域网/远程任意浏览器打开即听，未插 SDR 时也可离线启动浏览归档与离线解调复现。
 
 ## 快速开始
 
@@ -11,14 +11,41 @@ git clone https://github.com/yhy-8/LiteSDR.git
 cd LiteSDR
 pip install -r requirements.txt
 
-# 1. 启动 Web 控制面板（自动打开浏览器 http://127.0.0.1:8080，未插设备也可离线启动）
+# 1. 启动 Web + HTTP API 服务（自动打开浏览器 http://127.0.0.1:8080，未插设备也可离线启动）
 ./LiteSDR
 
-# 2. 查看已连接的 RTL-SDR 硬件与驱动状态
+# 无头服务器 / 树莓派后台启动（不弹浏览器、纯网页音频按需拉流、自动启动循环监听）
+./LiteSDR --host 0.0.0.0 --port 8080 --no-browser --autostart-sentinel
+
+# 2. 查看已连接的 RTL-SDR 硬件与驱动状态（服务运行时自动转查服务）
 ./LiteSDR info
 ```
 
 > **启动脚本说明**：`./LiteSDR` 启动时会自动加载项目根目录的 `.env`（已被 `.gitignore` 忽略），并依次检测 `LITESDR_PYTHON`、`.venv`/`venv` 及 `PATH` 中的 `python3`。使用 Conda 或特定虚拟环境时，在 `.env` 中写入 `LITESDR_PYTHON=/path/to/python` 即可持久生效。
+
+## Agent / CLI 统一控制（单套 HTTP API）
+
+Web 界面与外部 Agent 完全共用同一套 HTTP JSON API（无双套维护）。`./LiteSDR` 内置 3 条零重依赖的毫秒级桥接命令（自动发现本机运行端口，支持 `--url` / `LITESDR_URL` 跨机控制，默认输出紧凑 JSON 节省 Token，加 `--pretty` 可缩进美化）：
+
+```bash
+# 1. Agent 入口：1 次获取全部可用端点、参数与合法枚举（代码即文档）
+./LiteSDR schema
+
+# 2. 查看紧凑运行状态与本地数据目录路径
+./LiteSDR status
+
+# 3. 直接调用任意 HTTP API（GET 自动拼查询串，POST 自动组 JSON 体，也支持 --data）
+./LiteSDR call POST /api/tune text=433.92M mode=NFM bandwidth_hz=25000 recenter=true
+./LiteSDR call POST /api/scan start_text=430M end_text=440M step_hz=25000 snr_db=8
+./LiteSDR call POST /api/sentinel/control action=set_bands enable='["ism433","70cm"]'
+./LiteSDR call POST /api/sentinel/control action=start watch_mode=patrol strategy=sudden monitor_audio=false
+./LiteSDR call GET /api/sentinel/events limit=20 compact=1
+./LiteSDR call POST /api/sentinel/preview id=<event_id> mode=NFM
+./LiteSDR call POST /api/sentinel/events action=ignore freq_text=433.92M tolerance_hz=25000 reason="遥控器"
+./LiteSDR call POST /api/sentinel/control action=stop
+```
+
+> **树莓派 / 无头长期运行提示**：服务内置内核级单实例锁（重复执行 `./LiteSDR` 不会拉起冲突实例，CLI 也会自动发现实际运行端口）；采用纯 Web Audio 实时分块流（无浏览器监听时跳过循环监听解调与无头巡逻 FFT，零声卡依赖，也可直接 `curl -s http://HOST:8080/api/audio/stream?source=live` 拉取 48 kHz 单声道 `s16le` 实时音频流）；RTL-SDR 发生 USB 断流或巡逻静默卡死时会自动退避重连并恢复循环监听。
 
 ## 核心功能
 

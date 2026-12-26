@@ -38,10 +38,4 @@ else
   exit 1
 fi
 
-if ! "$PY" -c "import numpy, scipy" 2>/dev/null; then
-  echo "当前 Python ($PY) 缺少 numpy/scipy 依赖，请先执行: $PY -m pip install -r \"$DIR/requirements.txt\"" >&2
-  echo "（也可通过 LITESDR_PYTHON=/path/to/python ./LiteSDR 或直接修改本脚本指定自定义虚拟/Conda 环境）" >&2
-  exit 1
-fi
-
 exec "$PY" "$DIR/LiteSDR.py" "$@"

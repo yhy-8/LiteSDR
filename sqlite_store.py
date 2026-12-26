@@ -50,37 +50,80 @@ def decode_interleaved_iq(raw: bytes | np.ndarray, iq_format: str) -> np.ndarray
 class SQLiteStoreBase:
     """Thread-safe base class for LiteSDR SQLite stores with guaranteed connection closure."""
 
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, *, wal_mode: bool = True) -> None:
         self.db_path = db_path
+        self._wal_mode = bool(wal_mode)
         self._lock = threading.Lock()
+        self._last_vacuum_mono: float = 0.0
 
     @contextlib.contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
         """Context manager that commits/rolls back AND always closes the SQLite connection."""
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        if self._wal_mode:
+            try:
+                conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.Error:
+                pass
         try:
             with conn:
                 yield conn
         finally:
             conn.close()
 
+    def _enable_wal_locked(self, c: sqlite3.Connection) -> None:
+        if not self._wal_mode:
+            return
+        try:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
+            pass
+
     def _vacuum_locked(self) -> None:
         conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=5.0)
         try:
             conn.execute("VACUUM")
+            self._last_vacuum_mono = time.monotonic()
         except sqlite3.Error:
             pass
         finally:
             conn.close()
 
-    def _vacuum_if_fragmented(self) -> None:
+    def checkpoint_wal(self, mode: str = "PASSIVE") -> None:
+        if not self._wal_mode:
+            return
+        safe = mode if mode in ("PASSIVE", "FULL", "RESTART", "TRUNCATE") else "PASSIVE"
         with self._lock:
-            with self._conn() as c:
-                row = c.execute("PRAGMA freelist_count").fetchone()
-                free_pages = int(row[0]) if row else 0
-            if free_pages > 0:
-                self._vacuum_locked()
+            conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=5.0)
+            try:
+                conn.execute(f"PRAGMA wal_checkpoint({safe})")
+            except sqlite3.Error:
+                pass
+            finally:
+                conn.close()
+
+    def _maybe_vacuum_locked(
+        self,
+        *,
+        min_free_pages: int = 64,
+        min_free_ratio: float = 0.30,
+        min_interval_sec: float = 3600.0,
+        force: bool = False,
+    ) -> bool:
+        now = time.monotonic()
+        if not force and self._last_vacuum_mono > 0.0 and (now - self._last_vacuum_mono) < float(min_interval_sec):
+            return False
+        with self._conn() as c:
+            row_free = c.execute("PRAGMA freelist_count").fetchone()
+            row_total = c.execute("PRAGMA page_count").fetchone()
+            free_pages = int(row_free[0]) if row_free else 0
+            total_pages = max(1, int(row_total[0]) if row_total else 1)
+        if free_pages < int(min_free_pages) or (free_pages / float(total_pages)) < float(min_free_ratio):
+            return False
+        self._vacuum_locked()
+        return True
 
     @staticmethod
     def _alloc_unique_id_locked(c: sqlite3.Connection, table: str, stem: str) -> str:

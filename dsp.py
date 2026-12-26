@@ -169,6 +169,60 @@ def resample_audio(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarra
         return np.interp(x_new, x_old, audio).astype(np.float32)
 
 
+class StatefulLinearResampler:
+    """Click-free streaming fractional resampler keeping exact phase across live chunks.
+
+    Used when an SDR hardware sample rate is not an integer multiple of 48 kHz (e.g. 1.024 MHz
+    or 2.048 MHz) so live Web Audio and WAV recordings receive exact 48,000 Hz without drift.
+    """
+
+    def __init__(self) -> None:
+        self._prev: float = 0.0
+        self._has_prev: bool = False
+        self._pos: float = 0.0
+
+    def reset(self) -> None:
+        self._prev = 0.0
+        self._has_prev = False
+        self._pos = 0.0
+
+    def process(self, audio: np.ndarray, src_rate_hz: float, dst_rate_hz: float) -> np.ndarray:
+        if audio.size == 0:
+            return audio.astype(np.float32, copy=False)
+        if src_rate_hz <= 0.0 or dst_rate_hz <= 0.0 or abs(src_rate_hz - dst_rate_hz) <= 1.0:
+            return audio.astype(np.float32, copy=False)
+
+        x = audio.astype(np.float32, copy=False)
+        if self._has_prev:
+            buf = np.empty(x.size + 1, dtype=np.float32)
+            buf[0] = self._prev
+            buf[1:] = x
+        else:
+            buf = x
+            self._has_prev = True
+
+        if buf.size < 2:
+            self._prev = float(buf[-1])
+            return np.empty(0, dtype=np.float32)
+
+        step = float(src_rate_hz) / float(dst_rate_hz)
+        span = float(buf.size - 1)
+        max_pos = span - 1e-9
+        if self._pos > max_pos:
+            self._pos -= span
+            self._prev = float(buf[-1])
+            return np.empty(0, dtype=np.float32)
+
+        m = int(math.floor((max_pos - self._pos) / step)) + 1
+        p = self._pos + np.arange(m, dtype=np.float64) * step
+        i0 = np.minimum(buf.size - 2, p.astype(np.intp))
+        frac = (p - i0).astype(np.float32)
+        out = (buf[i0] * (1.0 - frac) + buf[i0 + 1] * frac).astype(np.float32, copy=False)
+        self._pos = (self._pos + m * step) - span
+        self._prev = float(buf[-1])
+        return out
+
+
 def demodulate_iq_offline(
     iq: np.ndarray,
     sample_rate_hz: int,
@@ -407,8 +461,6 @@ class Demodulator:
         self.mode = "WFM"
         self.bandwidth_hz = MODE_SPECS["WFM"].default_bw_hz
         self.vfo_offset_hz: float = 0.0  # Instant digital VFO offset from RF center
-        self.volume = 0.8
-        self.muted = False
         self.squelch_db: Optional[float] = None  # None = squelch off
         self.signal_db: float = -90.0
         self.squelch_open: bool = True
