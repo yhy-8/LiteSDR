@@ -10,8 +10,8 @@ from typing import Any, Optional
 
 import numpy as np
 
-from bookmarks import format_frequency
-from sqlite_store import SQLiteStoreBase, decode_interleaved_iq, extract_file_stem
+from .bookmarks import format_frequency
+from .sqlite_store import SQLiteStoreBase, decode_interleaved_iq, extract_file_stem
 
 RAW_MAGIC = b"LSDRRAW1"
 HEADER_SIZE = 16

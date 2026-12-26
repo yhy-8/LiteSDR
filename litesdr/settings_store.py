@@ -10,6 +10,8 @@ import sys
 import threading
 from typing import Any, Optional
 
+from . import PROJECT_ROOT
+
 DEFAULT_PATROL_BANDS: list[dict[str, Any]] = [
     {"id": "fm", "label": "FM 广播 (88-108M)", "start_hz": 87_500_000, "end_hz": 108_000_000, "step_hz": 100_000, "enabled": False, "custom": False},
     {"id": "air", "label": "航空通信 (118-137M)", "start_hz": 118_000_000, "end_hz": 137_000_000, "step_hz": 25_000, "enabled": False, "custom": False},
@@ -96,8 +98,7 @@ class SettingsStore:
 
     def __init__(self, path: Optional[str] = None, persist: bool = True) -> None:
         if path is None:
-            base = os.path.dirname(os.path.abspath(__file__))
-            path = os.path.join(base, "settings.json")
+            path = os.path.join(PROJECT_ROOT, "settings.json")
         self.path = path
         self.persist = bool(persist)
         self._lock = threading.RLock()

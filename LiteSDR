@@ -38,4 +38,4 @@ else
   exit 1
 fi
 
-exec "$PY" "$DIR/LiteSDR.py" "$@"
+exec env PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" "$PY" -m litesdr "$@"

@@ -19,6 +19,8 @@ from typing import Iterator, Optional
 
 import numpy as np
 
+from . import PROJECT_ROOT
+
 _c_stderr_lock = threading.RLock()
 _c_stderr_depth = 0
 
@@ -591,7 +593,7 @@ class LibRTLSDRDevice(BaseSDRDevice):
             if cls._lib_probed:
                 return cls._cached_lib
             cls._lib_probed = True
-            local_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib")
+            local_dir = os.path.join(PROJECT_ROOT, "lib")
             local_candidates: list[str] = [
                 os.path.join(local_dir, "librtlsdr.so.0"),
                 os.path.join(local_dir, "librtlsdr.so.2"),

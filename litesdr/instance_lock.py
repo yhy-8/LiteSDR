@@ -1,6 +1,6 @@
 """Kernel-managed single-instance lock (`fcntl.flock`) & live daemon URL discovery.
 
-Shared by the LiteSDR server entrypoint (`LiteSDR.py`) and the zero-dependency CLI
+Shared by the LiteSDR server entrypoint (`litesdr/app.py`) and the zero-dependency CLI
 client (`cli.py`). Never unlinks the lockfile on release so POSIX flock-vs-unlink
 inode races are impossible; the OS kernel automatically releases the lock on crash
 or SIGKILL.
@@ -13,8 +13,10 @@ import json
 import os
 from typing import Any, Optional
 
+from . import PROJECT_ROOT
+
 DEFAULT_API_URL = "http://127.0.0.1:8080"
-DEFAULT_LOCK_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".litesdr.lock")
+DEFAULT_LOCK_PATH = os.path.join(PROJECT_ROOT, ".litesdr.lock")
 
 
 def _format_url(host: str, port: int) -> str:

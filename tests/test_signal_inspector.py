@@ -6,8 +6,8 @@ import unittest
 
 import numpy as np
 
-from dsp import MODES, Demodulator, compute_avg_psd_power
-from signal_inspector import (
+from litesdr.dsp import MODES, Demodulator, compute_avg_psd_power
+from litesdr.signal_inspector import (
     LiveSignalHealthTracker,
     ProfileMatch,
     SIGNAL_PROFILES,

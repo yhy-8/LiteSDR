@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from bandplan import (
+from litesdr.bandplan import (
     BANDPLAN_CATEGORIES,
     BANDPLAN_SEGMENTS,
     get_bandplan_segments,

@@ -17,13 +17,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
-from bookmarks import parse_frequency
-from dsp import MODES, SpectrumAnalyzer
-from gpu_ai import DENOISE_PROFILES
-from radio_engine import AIModelUnavailableError, ManualModeConflictError, RadioEngine
-from sentinel import VALID_MONITOR_MODES, VALID_NOISE_FILTER_MODES, VALID_STRATEGIES
+from . import PROJECT_ROOT
+from .bookmarks import parse_frequency
+from .dsp import MODES, SpectrumAnalyzer
+from .gpu_ai import DENOISE_PROFILES
+from .radio_engine import AIModelUnavailableError, ManualModeConflictError, RadioEngine
+from .sentinel import VALID_MONITOR_MODES, VALID_NOISE_FILTER_MODES, VALID_STRATEGIES
 
-WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+WEB_DIR = os.path.join(PROJECT_ROOT, "web")
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 
 _STATIC_CONTENT_TYPES = {

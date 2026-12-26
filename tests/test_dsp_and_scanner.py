@@ -6,13 +6,13 @@ import unittest
 
 import numpy as np
 
-from band_scanner import (
+from litesdr.band_scanner import (
     analyze_spectrum_thresholds,
     estimate_adaptive_bandwidth,
     extract_spectrum_peaks,
 )
-from bookmarks import format_frequency, parse_frequency
-from dsp import MODES, Demodulator, SpectrumAnalyzer, compute_avg_psd_power
+from litesdr.bookmarks import format_frequency, parse_frequency
+from litesdr.dsp import MODES, Demodulator, SpectrumAnalyzer, compute_avg_psd_power
 
 
 class DspAndScannerTest(unittest.TestCase):

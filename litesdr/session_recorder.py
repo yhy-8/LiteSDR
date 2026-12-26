@@ -25,15 +25,15 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import numpy as np
 from scipy.fft import fft as _sp_fft
 
-from audio_stream import float32_to_pcm16_bytes
-from dsp import (
+from .audio_stream import float32_to_pcm16_bytes
+from .dsp import (
     StatefulFIRDecimator,
     build_complex_decimator_chain,
     freq_shift_iq,
     get_hann_window,
 )
-from gpu_ai import render_demod_preview_wav
-from recording_store import (
+from .gpu_ai import render_demod_preview_wav
+from .recording_store import (
     HEADER_SIZE,
     RAW_MAGIC,
     WF_DB_MAX,
@@ -46,7 +46,7 @@ from recording_store import (
 )
 
 if TYPE_CHECKING:
-    from gpu_ai import GPUNeuralEngine
+    from .gpu_ai import GPUNeuralEngine
 
 _SPEC_CONTIG_READ_MAX_BYTES = 24 * 1024 * 1024
 _SPEC_FFT_WORKERS = min(4, os.cpu_count() or 2)

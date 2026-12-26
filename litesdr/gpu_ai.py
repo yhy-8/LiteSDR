@@ -19,7 +19,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 from scipy.signal import butter, sosfilt, sosfilt_zi
 
-from ai_registry import (
+from .ai_registry import (
     ALL_AI_DEPS,
     AIModelUnavailableError,
     DENOISE_PROFILES,
@@ -31,9 +31,9 @@ from ai_registry import (
     ModelDownloadManager,
     torch,
 )
-from audio_stream import write_wav_f32
-from band_scanner import extract_rf_telemetry
-from dsp import demodulate_iq_offline, resample_audio
+from .audio_stream import write_wav_f32
+from .band_scanner import extract_rf_telemetry
+from .dsp import demodulate_iq_offline, resample_audio
 
 if HAS_TORCHAUDIO:
     import torchaudio

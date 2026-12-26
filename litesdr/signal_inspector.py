@@ -28,9 +28,9 @@ import time
 import numpy as np
 from scipy.signal import butter, sosfilt
 
-from band_scanner import analyze_spectrum_thresholds
-from bandplan import lookup_bandplan
-from dsp import compute_avg_psd_power, freq_shift_iq
+from .band_scanner import analyze_spectrum_thresholds
+from .bandplan import lookup_bandplan
+from .dsp import compute_avg_psd_power, freq_shift_iq
 
 VERDICT_META: dict[str, dict[str, str]] = {
     "valid": {"label": "有效信号", "tone": "ok"},

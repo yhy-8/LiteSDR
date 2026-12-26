@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
-from instance_lock import DEFAULT_API_URL, resolve_default_api_url
+from .instance_lock import DEFAULT_API_URL, resolve_default_api_url
 
 CLI_COMMAND_NAMES = ("schema", "status", "call")
 _DIRECT_OPENER = build_opener(ProxyHandler({}))

@@ -12,6 +12,8 @@ import threading
 import urllib.request
 from typing import Any, Callable, Optional
 
+from . import PROJECT_ROOT
+
 
 def normalize_proxy_env() -> None:
     """Normalize Clash/system `socks://` proxy URLs so huggingface_hub/httpx never crashes."""
@@ -28,7 +30,7 @@ def normalize_proxy_env() -> None:
 
 normalize_proxy_env()
 
-MODELS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+MODELS_DIR = os.path.join(PROJECT_ROOT, "models")
 
 DENOISE_PROFILES: dict[str, dict[str, Any]] = {
     "mossformer2_48k": {

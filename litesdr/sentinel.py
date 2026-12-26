@@ -24,27 +24,27 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 
-from band_scanner import (
+from .band_scanner import (
     analyze_spectrum_thresholds,
     compute_max_hold_psd_db,
     estimate_adaptive_bandwidth,
     extract_rf_telemetry,
     extract_spectrum_peaks,
 )
-from bandplan import infer_channel_profile, infer_default_mode
-from bookmarks import format_frequency
-from dsp import build_complex_decimator_chain, clamp_mode_bandwidth, compute_avg_psd_power, freq_shift_iq
-from gpu_ai import render_demod_preview_wav
-from recording_store import complex_to_ci16_bytes
-from sdr_device import SDRDeviceError
-from sentinel_baseline import DEFAULT_BASELINE_TOL_HZ, DEFAULT_BUCKET_HZ, SentinelBaselineTracker
-from sentinel_store import EventStore, build_patrol_band, load_sigmf_iq, normalize_patrol_bands
-from settings_store import DEFAULT_PATROL_BANDS, SettingsStore, get_default_settings
-from signal_inspector import inspect_signal_physics, inspect_wideband_candidate
+from .bandplan import infer_channel_profile, infer_default_mode
+from .bookmarks import format_frequency
+from .dsp import build_complex_decimator_chain, clamp_mode_bandwidth, compute_avg_psd_power, freq_shift_iq
+from .gpu_ai import render_demod_preview_wav
+from .recording_store import complex_to_ci16_bytes
+from .sdr_device import SDRDeviceError
+from .sentinel_baseline import DEFAULT_BASELINE_TOL_HZ, DEFAULT_BUCKET_HZ, SentinelBaselineTracker
+from .sentinel_store import EventStore, build_patrol_band, load_sigmf_iq, normalize_patrol_bands
+from .settings_store import DEFAULT_PATROL_BANDS, SettingsStore, get_default_settings
+from .signal_inspector import inspect_signal_physics, inspect_wideband_candidate
 
 if TYPE_CHECKING:
-    from gpu_ai import GPUNeuralEngine
-    from radio_engine import RadioEngine
+    from .gpu_ai import GPUNeuralEngine
+    from .radio_engine import RadioEngine
 
 STRATEGY_LABELS = {
     "sudden": "突发信号",

@@ -11,10 +11,10 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from bandplan import infer_fallback_bw
-from bookmarks import format_frequency
-from dsp import MODE_SPECS, clamp_mode_bandwidth, compute_avg_psd_power, get_hann_window
-from sdr_device import BaseSDRDevice, DeviceInfo
+from .bandplan import infer_fallback_bw
+from .bookmarks import format_frequency
+from .dsp import MODE_SPECS, clamp_mode_bandwidth, compute_avg_psd_power, get_hann_window
+from .sdr_device import BaseSDRDevice, DeviceInfo
 
 
 def analyze_spectrum_thresholds(inner_db: np.ndarray) -> dict[str, float]:
@@ -193,7 +193,7 @@ def sweep_rf_band(
     use_auto = fixed_snr_db is None
     wb_inspector = None
     if inspect_candidates:
-        from signal_inspector import inspect_wideband_candidate
+        from .signal_inspector import inspect_wideband_candidate
         wb_inspector = inspect_wideband_candidate
 
     cur_center = lo + usable_bw // 2
@@ -213,7 +213,7 @@ def sweep_rf_band(
             if iq.size == 0:
                 empty_streak += 1
                 if empty_streak >= 3:
-                    from sdr_device import SDRDeviceError
+                    from .sdr_device import SDRDeviceError
 
                     raise SDRDeviceError("USB 巡逻扫频静默超时 (连续空读)")
             else:

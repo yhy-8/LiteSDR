@@ -16,24 +16,24 @@ from urllib.request import urlopen
 
 import numpy as np
 
-import LiteSDR
-from audio_stream import AudioStreamHub
-from band_scanner import sweep_rf_band
-from cli import parse_cli_value
-from dsp import StatefulLinearResampler
-from instance_lock import (
+import litesdr.app as LiteSDR
+from litesdr.audio_stream import AudioStreamHub
+from litesdr.band_scanner import sweep_rf_band
+from litesdr.cli import parse_cli_value
+from litesdr.dsp import StatefulLinearResampler
+from litesdr.instance_lock import (
     DEFAULT_API_URL,
     InstanceLock,
     discover_running_instance,
     resolve_default_api_url,
 )
-from radio_engine import RadioEngine
-from recording_store import RecordingStore, complex_to_ci16_bytes, read_sdrraw_footer
-from sdr_device import BaseSDRDevice, DeviceInfo, SDRDeviceError
-from sentinel_store import EventStore
-from session_recorder import SessionRecorder
-import web_server
-from web_server import start_web_server
+from litesdr.radio_engine import RadioEngine
+from litesdr.recording_store import RecordingStore, complex_to_ci16_bytes, read_sdrraw_footer
+from litesdr.sdr_device import BaseSDRDevice, DeviceInfo, SDRDeviceError
+from litesdr.sentinel_store import EventStore
+from litesdr.session_recorder import SessionRecorder
+import litesdr.web_server as web_server
+from litesdr.web_server import start_web_server
 
 
 class _FakeSDRDevice(BaseSDRDevice):
@@ -157,11 +157,11 @@ class CliCoreHelpersTest(unittest.TestCase):
         self.assertEqual(parse_cli_value("Infinity"), "Infinity")
 
     def test_cli_entry_lazy_imports_without_heavy_dsp_deps(self) -> None:
-        """Importing LiteSDR for CLI control must NOT eagerly load numpy/scipy/torch."""
+        """Importing litesdr.app for CLI control must NOT eagerly load numpy/scipy/torch."""
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         code = (
-            "import sys, LiteSDR; "
-            "heavy = [m for m in ('numpy', 'scipy', 'torch', 'radio_engine') if m in sys.modules]; "
+            "import sys, litesdr.app; "
+            "heavy = [m for m in ('numpy', 'scipy', 'torch', 'litesdr.radio_engine') if m in sys.modules]; "
             "assert not heavy, f'Unexpected heavy imports: {heavy}'"
         )
         res = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, check=False)
@@ -417,7 +417,7 @@ class AgentSchemaAndThinCliTest(unittest.TestCase):
                 self.assertEqual(existing2["pid"], os.getpid())
 
                 # CLI status WITHOUT --url automatically discovers live port from lockfile
-                with mock.patch("cli.resolve_default_api_url", side_effect=lambda: resolve_default_api_url(lock_path)):
+                with mock.patch("litesdr.cli.resolve_default_api_url", side_effect=lambda: resolve_default_api_url(lock_path)):
                     with mock.patch.dict(os.environ, {}, clear=False):
                         os.environ.pop("LITESDR_URL", None)
                         rc, out, err = _run_cli(["status"])
@@ -425,15 +425,15 @@ class AgentSchemaAndThinCliTest(unittest.TestCase):
                 self.assertIn("tuned_hz", json.loads(out))
 
                 # Duplicate `./LiteSDR --no-browser` exits 1 without spawning a second server
-                with mock.patch("LiteSDR.InstanceLock", return_value=InstanceLock(lock_path)):
+                with mock.patch("litesdr.app.InstanceLock", return_value=InstanceLock(lock_path)):
                     rc, _out, err = _run_cli(["--no-browser"])
                 self.assertEqual(rc, 1)
                 self.assertIn("已在运行", err)
                 self.assertIn(self.base_url, err)
 
                 # Duplicate interactive `./LiteSDR` opens existing UI URL and exits 0
-                with mock.patch("LiteSDR.InstanceLock", return_value=InstanceLock(lock_path)), mock.patch(
-                    "LiteSDR._open_browser_quietly"
+                with mock.patch("litesdr.app.InstanceLock", return_value=InstanceLock(lock_path)), mock.patch(
+                    "litesdr.app._open_browser_quietly"
                 ) as m_open:
                     rc, out, _err = _run_cli([])
                 self.assertEqual(rc, 0)
@@ -454,7 +454,7 @@ class ConnectedControlAndWebAudioTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._tmp = tempfile.TemporaryDirectory()
         cls.fake_dev = _FakeSDRDevice()
-        with mock.patch("radio_engine.open_sdr", return_value=cls.fake_dev):
+        with mock.patch("litesdr.radio_engine.open_sdr", return_value=cls.fake_dev):
             cls.engine = RadioEngine(
                 recordings_dir=os.path.join(cls._tmp.name, "recordings"),
                 sentinel_dir=os.path.join(cls._tmp.name, "sentinel_data"),
@@ -558,7 +558,7 @@ class ConnectedControlAndWebAudioTest(unittest.TestCase):
         self.assertFalse(json.loads(out)["sentinel"]["running"])
 
         # `./LiteSDR info --url ...` queries the target daemon directly WITHOUT touching local USB
-        with mock.patch("sdr_device.open_sdr", side_effect=AssertionError("must not probe local USB when --url is given")):
+        with mock.patch("litesdr.sdr_device.open_sdr", side_effect=AssertionError("must not probe local USB when --url is given")):
             rc, out, err = _run_cli(["info", "--url", self.base_url])
             self.assertEqual(rc, 0, err)
             self.assertIn("Mock RTL-SDR V4", out)
@@ -686,7 +686,7 @@ class HeadlessReliabilityAndWalTest(unittest.TestCase):
                     raise SDRDeviceError("No RTL-SDR plugged yet")
                 return dev
 
-            with mock.patch("radio_engine.open_sdr", side_effect=_fake_open):
+            with mock.patch("litesdr.radio_engine.open_sdr", side_effect=_fake_open):
                 engine = RadioEngine(
                     recordings_dir=os.path.join(tmp, "recordings"),
                     sentinel_dir=os.path.join(tmp, "sentinel_data"),
@@ -725,7 +725,7 @@ class HeadlessReliabilityAndWalTest(unittest.TestCase):
                     raise SDRDeviceError("Transient USB re-enumeration")
                 return second_dev
 
-            with mock.patch("radio_engine.open_sdr", side_effect=_fake_open):
+            with mock.patch("litesdr.radio_engine.open_sdr", side_effect=_fake_open):
                 engine = RadioEngine(
                     recordings_dir=os.path.join(tmp, "recordings"),
                     sentinel_dir=os.path.join(tmp, "sentinel_data"),

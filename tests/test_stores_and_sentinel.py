@@ -10,12 +10,12 @@ import unittest
 
 import numpy as np
 
-from bookmarks import BookmarkStore
-from recording_store import RecordingStore, complex_to_ci16_bytes, complex_to_cu8_bytes, decode_raw_bytes
-from sentinel import SentinelAgent
-from sentinel_baseline import SentinelBaselineTracker
-from sentinel_store import EventStore, load_sigmf_iq, normalize_patrol_bands
-from settings_store import SettingsStore
+from litesdr.bookmarks import BookmarkStore
+from litesdr.recording_store import RecordingStore, complex_to_ci16_bytes, complex_to_cu8_bytes, decode_raw_bytes
+from litesdr.sentinel import SentinelAgent
+from litesdr.sentinel_baseline import SentinelBaselineTracker
+from litesdr.sentinel_store import EventStore, load_sigmf_iq, normalize_patrol_bands
+from litesdr.settings_store import SettingsStore
 
 
 class StoresAndSentinelTest(unittest.TestCase):

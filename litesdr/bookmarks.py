@@ -11,6 +11,8 @@ import threading
 from dataclasses import asdict, dataclass
 from typing import Optional
 
+from . import PROJECT_ROOT
+
 
 @dataclass
 class Bookmark:
@@ -93,8 +95,7 @@ class BookmarkStore:
 
     def __init__(self, path: Optional[str] = None) -> None:
         if path is None:
-            base = os.path.dirname(os.path.abspath(__file__))
-            path = os.path.join(base, "bookmarks.json")
+            path = os.path.join(PROJECT_ROOT, "bookmarks.json")
         self.path = path
         self._lock = threading.RLock()
         self.bookmarks: list[Bookmark] = []

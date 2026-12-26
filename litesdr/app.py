@@ -19,22 +19,22 @@ import sys
 import threading
 import webbrowser
 
-from bookmarks import format_frequency
-from cli import (
+from . import PROJECT_ROOT
+from .bookmarks import format_frequency
+from .cli import (
     CLIError,
     LiteSDRClient,
     build_cli_parsers,
     extract_leading_client_args,
     run_cli_subcommand,
 )
-from instance_lock import InstanceLock, discover_running_instance, resolve_default_api_url
+from .instance_lock import InstanceLock, discover_running_instance, resolve_default_api_url
 
 
 def _print_missing_dep_error(exc: ModuleNotFoundError) -> int:
-    root = os.path.dirname(os.path.abspath(__file__))
     print(
         f"当前 Python ({sys.executable}) 缺少依赖 {exc.name}，请先执行: "
-        f'{sys.executable} -m pip install -r "{os.path.join(root, "requirements.txt")}"\n'
+        f'{sys.executable} -m pip install -r "{os.path.join(PROJECT_ROOT, "requirements.txt")}"\n'
         "（也可在 .env 中设置 LITESDR_PYTHON=/path/to/python 指定虚拟/Conda 环境）",
         file=sys.stderr,
     )
@@ -131,7 +131,7 @@ def _cmd_info(args: argparse.Namespace, leading_opts: dict | None = None) -> int
 
     # 3. Direct USB hardware probe (lazy-imports numpy/sdr_device only when needed).
     try:
-        from sdr_device import SDRDeviceError, open_sdr
+        from .sdr_device import SDRDeviceError, open_sdr
     except ModuleNotFoundError as exc:
         return _print_missing_dep_error(exc)
 
@@ -185,9 +185,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     # Lazy import heavy DSP/HTTP modules only when launching the server daemon.
     try:
-        from radio_engine import RadioEngine
-        from sdr_device import SDRDeviceError
-        from web_server import start_web_server
+        from .radio_engine import RadioEngine
+        from .sdr_device import SDRDeviceError
+        from .web_server import start_web_server
     except ModuleNotFoundError as exc:
         inst_lock.release()
         return _print_missing_dep_error(exc)

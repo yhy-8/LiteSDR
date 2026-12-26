@@ -9,8 +9,8 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from radio_engine import RadioEngine
-from web_server import start_web_server
+from litesdr.radio_engine import RadioEngine
+from litesdr.web_server import start_web_server
 
 
 class WebApiTest(unittest.TestCase):

@@ -10,9 +10,9 @@ from typing import Any, Optional
 
 import numpy as np
 
-from bookmarks import format_frequency
-from settings_store import DEFAULT_PATROL_BANDS
-from sqlite_store import SQLiteStoreBase, decode_interleaved_iq, extract_file_stem
+from .bookmarks import format_frequency
+from .settings_store import DEFAULT_PATROL_BANDS
+from .sqlite_store import SQLiteStoreBase, decode_interleaved_iq, extract_file_stem
 
 END_REASON_LABELS = {
     "signal_ended": "信号自然结束",

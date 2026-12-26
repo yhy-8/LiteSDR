@@ -16,18 +16,19 @@ from typing import Any, Optional
 
 import numpy as np
 
-from audio_stream import AUDIO_CHANNELS, AUDIO_RATE_HZ, AudioStreamHub
-from band_scanner import compute_max_hold_psd_db, estimate_adaptive_bandwidth, sweep_rf_band
-from bandplan import BANDPLAN_CATEGORIES, get_bandplan_segments
-from bookmarks import BAND_PRESETS, BookmarkStore
-from dsp import MODE_SPECS, MODES, Demodulator, SpectrumAnalyzer, StatefulLinearResampler
-from gpu_ai import AIModelUnavailableError, DENOISE_PROFILES, GPUNeuralEngine
-from recording_store import WF_DB_MAX, WF_DB_MIN
-from sdr_device import BaseSDRDevice, DeviceInfo, SDRDeviceError, open_sdr
-from sentinel import SentinelAgent
-from session_recorder import SessionRecorder
-from settings_store import SettingsStore, get_default_settings
-from signal_inspector import LiveSignalHealthTracker
+from . import PROJECT_ROOT
+from .audio_stream import AUDIO_CHANNELS, AUDIO_RATE_HZ, AudioStreamHub
+from .band_scanner import compute_max_hold_psd_db, estimate_adaptive_bandwidth, sweep_rf_band
+from .bandplan import BANDPLAN_CATEGORIES, get_bandplan_segments
+from .bookmarks import BAND_PRESETS, BookmarkStore
+from .dsp import MODE_SPECS, MODES, Demodulator, SpectrumAnalyzer, StatefulLinearResampler
+from .gpu_ai import AIModelUnavailableError, DENOISE_PROFILES, GPUNeuralEngine
+from .recording_store import WF_DB_MAX, WF_DB_MIN
+from .sdr_device import BaseSDRDevice, DeviceInfo, SDRDeviceError, open_sdr
+from .sentinel import SentinelAgent
+from .session_recorder import SessionRecorder
+from .settings_store import SettingsStore, get_default_settings
+from .signal_inspector import LiveSignalHealthTracker
 
 FFT_SIZE = 4096
 DB_MIN = WF_DB_MIN
@@ -96,7 +97,7 @@ class RadioEngine:
         self.auto_reconnect_on_drop = bool(auto_reconnect)
         self._reconnect_backoff_sec = tuple(max(0.01, float(x)) for x in reconnect_backoff_sec) or (2.0,)
         self._rx_stall_timeout_sec = max(0.2, float(rx_stall_timeout_sec))
-        base_dir = os.path.dirname(os.path.abspath(__file__))
+        base_dir = PROJECT_ROOT
         self.recordings_dir = recordings_dir or os.path.join(base_dir, "recordings")
 
         self._persist_enabled = bool(persist_settings)
