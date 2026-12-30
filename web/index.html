@@ -329,13 +329,25 @@
             </div>
 
             <div class="field">
-              <label for="sentNoiseFilter">物理杂音过滤（纯物理特征体检）</label>
+              <label for="sentNoiseFilter">信号识别与过滤策略</label>
               <select id="sentNoiseFilter">
-                <option value="tag_only">仅标注（不过滤）</option>
-                <option value="balanced" selected>标准净化（推荐默认）</option>
-                <option value="strict">严格纯净（仅留高可信有效信号）</option>
+                <option value="tag_only">仅标注（物理体检，不过滤）</option>
+                <option value="balanced" selected>标准物理净化（推荐默认）</option>
+                <option value="strict">严格物理纯净（仅留高可信有效信号）</option>
+                <option value="speech">组合语音识别（物理净化 + Silero VAD 语音确认）</option>
               </select>
               <div id="sentNoiseFilterHint" style="font-size:10px;color:var(--muted);line-height:1.45;margin-top:2px;"></div>
+              <div id="sentRecBox" class="ai-card" style="display:none;gap:6px;padding:7px 9px;margin-top:5px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                  <span style="font-size:11px;font-weight:700;color:var(--accent);">🎙️ 语音识别可选模型</span>
+                  <span id="sentRecReady" class="pill" style="padding:1px 6px;font-size:10px;">检查中...</span>
+                </div>
+                <div id="sentRecDepHint" class="ai-dep-hint" style="display:none;">
+                  <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;">缺可选库: <code id="sentRecInstallCmd">pip install sherpa-onnx</code></span>
+                  <button id="btnCopyRecCmd" style="padding:2px 6px;font-size:10px;flex-shrink:0;">复制</button>
+                </div>
+                <div id="sentRecModelList" class="ai-p-list"></div>
+              </div>
             </div>
           </div>
         </details>

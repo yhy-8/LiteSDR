@@ -21,7 +21,7 @@ bookmarks.json
 *.db-wal
 *.db-shm
 
-# AI model weights (downloaded on demand via Web UI, never committed)
+# AI & speech recognition model weights (downloaded on demand via Web UI, never committed)
 models/*.tar
 models/*.jit
 models/*.pt

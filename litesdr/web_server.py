@@ -48,6 +48,7 @@ _SENTINEL_CFG_KEYS = (
     "hangover_sec",
     "max_record_sec",
     "cooldown_sec",
+    "recognition",
 )
 
 
@@ -104,6 +105,7 @@ def build_api_schema() -> dict[str, Any]:
             {"method": "GET", "path": "/api/audio/stream", "query": {"source": "live|sentinel"}, "desc": "Chunked 48 kHz mono s16le raw PCM audio stream"},
             {"method": "GET", "path": "/api/sentinel/events", "query": {"limit": "int (default 80)", "compact": "1|0 (1 omits timeline/sparkline)"}, "desc": "List sentinel SigMF captures"},
             {"method": "GET", "path": "/api/sentinel/events/<id>", "desc": "Full single capture detail including telemetry & iq_path"},
+            {"method": "GET", "path": "/api/sentinel/recognition/models", "desc": "Optional Silero VAD speech recognition model status (sherpa-onnx)"},
             {"method": "GET", "path": "/api/recordings", "query": {"limit": "int (default 80)"}, "desc": "List manual/pre-record (.wav + .sdrraw) sessions"},
             {"method": "GET", "path": "/api/recordings/<id>", "desc": "Single recording session detail with segments & paths"},
             {"method": "GET", "path": "/api/recordings/spectrogram", "query": {"id": "session_id", "t0": "float", "t1": "float", "f0": "float", "f1": "float", "w": "int", "h": "int"}, "desc": "Render on-demand viewport spectrogram from .sdrraw"},
@@ -120,9 +122,10 @@ def build_api_schema() -> dict[str, Any]:
             {"method": "POST", "path": "/api/pause", "body": {"paused": "bool (omit to toggle)"}, "desc": "Pause/resume live RX & USB standby"},
             {"method": "POST", "path": "/api/scan", "body": {"start_hz|start_text": "int|str", "end_hz|end_text": "int|str", "step_hz": "int", "snr_db": "float"}, "desc": "Sweep frequency range and list active peaks"},
             {"method": "POST", "path": "/api/bookmarks", "body": {"action": "add|delete", "name": "str", "freq_hz|text": "int|str", "mode": "enum", "bandwidth_hz": "int", "index": "int"}, "desc": "Manage bookmarks"},
-            {"method": "POST", "path": "/api/sentinel/control", "body": {"action": "status|configure|start|stop|skip|reset_baseline|add_band|remove_band|set_bands", "watch_mode": "enum", "strategy": "enum", "noise_filter_mode": "enum", "monitor_audio": "bool", "monitor_mode": "enum", "bands": "list[band]", "hangover_sec": "float", "max_record_sec": "float", "cooldown_sec": "float", "enable": "list[band_id]|'all'", "disable": "list[band_id]|'all'", "start_hz|start_text": "int|str", "end_hz|end_text": "int|str", "step_hz|step_text": "int|str", "label": "str", "enabled": "bool", "id": "band_id", "ignore": "bool", "restore_manual": "bool"}, "desc": "Control autonomous cyclic monitor & patrol bands"},
+            {"method": "POST", "path": "/api/sentinel/control", "body": {"action": "status|configure|start|stop|skip|reset_baseline|add_band|remove_band|set_bands", "watch_mode": "enum", "strategy": "enum", "noise_filter_mode": "enum", "monitor_audio": "bool", "monitor_mode": "enum", "bands": "list[band]", "hangover_sec": "float", "max_record_sec": "float", "cooldown_sec": "float", "recognition": {"min_vad_sec": "0.1..30", "min_vad_ratio": "0..1", "peak_snr_min_db": "0..60", "suppress_threshold": "int>=1", "suppress_sec": "0..86400"}, "enable": "list[band_id]|'all'", "disable": "list[band_id]|'all'", "start_hz|start_text": "int|str", "end_hz|end_text": "int|str", "step_hz|step_text": "int|str", "label": "str", "enabled": "bool", "id": "band_id", "ignore": "bool", "restore_manual": "bool"}, "desc": "Control autonomous cyclic monitor & patrol bands"},
             {"method": "POST", "path": "/api/sentinel/preview", "body": {"id": "event_id", "mode": "enum", "bandwidth_hz": "int", "denoise": "bool", "denoise_profile": "enum", "denoise_strength": "0.2..1.0"}, "desc": "Offline-demodulate a SigMF capture to WAV and return file_path"},
             {"method": "POST", "path": "/api/sentinel/events", "body": {"action": "delete|clear|ignore|clear_ignores|update_ignore|unignore", "id": "event_or_ignore_id", "ev_id": "event_id", "freq_hz|freq_text": "int|str", "tolerance_hz": "int", "reason": "str", "enabled": "bool", "compact": "bool (default true)"}, "desc": "Delete captures or manage noise ignore list"},
+            {"method": "POST", "path": "/api/sentinel/recognition/models/download", "body": {"model": "all|silero_vad"}, "desc": "Download optional Silero VAD model on demand"},
             {"method": "POST", "path": "/api/recording/config", "body": {"pre_record_enabled": "bool", "pre_record_sec": "5..180", "iq_mode": "full_span|vfo_240k", "iq_bandwidth_hz": "int (0=full_span)"}, "desc": "Configure rolling pre-record & IQ capture width"},
             {"method": "POST", "path": "/api/recording/action", "body": {"action": "save_prerecord|start_continuous|stop_continuous", "include_prerecord": "bool"}, "desc": "Save pre-record buffer or start/stop continuous recording"},
             {"method": "POST", "path": "/api/recordings/delete", "body": {"action": "delete|clear", "id": "session_id"}, "desc": "Delete recording session(s)"},
@@ -435,6 +438,9 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
             }
         )
 
+    def _get_recognition_models(self, _qs: dict[str, list[str]]) -> None:
+        self._send_json({"recognition": self.engine.sentinel.get_recognition_models_status()})
+
     def _get_recordings(self, qs: dict[str, list[str]]) -> None:
         limit = int(qs.get("limit", ["80"])[0])
         self._send_json(
@@ -670,6 +676,7 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
                 hangover_sec=body.get("hangover_sec"),
                 max_record_sec=body.get("max_record_sec"),
                 cooldown_sec=body.get("cooldown_sec"),
+                recognition=body.get("recognition"),
             )
         if action == "start":
             st = self.engine.sentinel.start()
@@ -752,6 +759,10 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
         compact = bool(body.get("compact", True))
         self._send_json({"events": store.list_events(compact=compact), "sentinel": self.engine.sentinel.get_status()})
 
+    def _post_recognition_models_download(self, body: dict[str, Any]) -> None:
+        status = self.engine.sentinel.start_recognition_model_download(str(body.get("model") or "all"))
+        self._send_json({"recognition": status})
+
     def _post_scan(self, body: dict[str, Any]) -> None:
         start_hz = _parse_freq_arg(body, "start_text", "start_hz")
         end_hz = _parse_freq_arg(body, "end_text", "end_hz")
@@ -805,6 +816,7 @@ _GET_ROUTES: dict[str, Callable[[_SDRRequestHandler, dict[str, list[str]]], None
     "/api/ai/status": _SDRRequestHandler._get_ai_status,
     "/api/ai/models": _SDRRequestHandler._get_ai_models,
     "/api/sentinel/events": _SDRRequestHandler._get_sentinel_events,
+    "/api/sentinel/recognition/models": _SDRRequestHandler._get_recognition_models,
     "/api/recordings": _SDRRequestHandler._get_recordings,
     "/api/recordings/spectrogram": _SDRRequestHandler._get_recording_spectrogram,
 }
@@ -830,6 +842,7 @@ _POST_ROUTES: dict[str, Callable[[_SDRRequestHandler, dict[str, Any]], None]] = 
     "/api/sentinel/control": _SDRRequestHandler._post_sentinel_control,
     "/api/sentinel/preview": _SDRRequestHandler._post_sentinel_preview,
     "/api/sentinel/events": _SDRRequestHandler._post_sentinel_events,
+    "/api/sentinel/recognition/models/download": _SDRRequestHandler._post_recognition_models_download,
     "/api/scan": _SDRRequestHandler._post_scan,
     "/api/bookmarks": _SDRRequestHandler._post_bookmarks,
 }

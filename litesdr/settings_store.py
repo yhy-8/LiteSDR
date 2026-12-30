@@ -12,6 +12,14 @@ from typing import Any, Optional
 
 from . import PROJECT_ROOT
 
+DEFAULT_RECOGNITION_CONFIG: dict[str, Any] = {
+    "min_vad_sec": 0.8,
+    "min_vad_ratio": 0.05,
+    "peak_snr_min_db": 5.5,
+    "suppress_threshold": 2,
+    "suppress_sec": 1800.0,
+}
+
 DEFAULT_PATROL_BANDS: list[dict[str, Any]] = [
     {"id": "fm", "label": "FM 广播 (88-108M)", "start_hz": 87_500_000, "end_hz": 108_000_000, "step_hz": 100_000, "enabled": False, "custom": False},
     {"id": "air", "label": "航空通信 (118-137M)", "start_hz": 118_000_000, "end_hz": 137_000_000, "step_hz": 25_000, "enabled": False, "custom": False},
@@ -65,6 +73,7 @@ def get_default_settings() -> dict[str, Any]:
             "hangover_sec": 2.5,
             "max_record_sec": 60.0,
             "cooldown_sec": 45.0,
+            "recognition": dict(DEFAULT_RECOGNITION_CONFIG),
         },
         "ui": {
             "db_view_min": None,

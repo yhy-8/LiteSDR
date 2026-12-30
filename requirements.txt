@@ -4,6 +4,10 @@
 # 快速安装（轻量基础版，默认不含 AI 降噪）:
 #   pip install -r requirements.txt
 #
+# 如需启用循环监听的组合语音识别过滤（noise_filter_mode=speech），另需可选依赖:
+#   pip install sherpa-onnx
+# 模型权重不入库，在 Web「循环监听」策略面板按需下载 Silero VAD (0.6 MB)。
+#
 # 如需启用 AI 实时神经降噪，请取消下方【AI 降噪可选依赖】的注释，
 # 或手动执行: pip install torch torchaudio einops MPSENet
 # 安装后在 Web 界面「✨ AI 降噪」中按需从网络下载对应权重文件即可。

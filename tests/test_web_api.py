@@ -75,6 +75,75 @@ class WebApiTest(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("error", err)
 
+    def test_sentinel_recognition_filter_and_model_api(self) -> None:
+        from unittest.mock import patch
+        from litesdr.recognition_models import RecognitionModelManager
+
+        # Speech recognition is a signal-filter level, never a trigger strategy.
+        code, err = self._post_json("/api/sentinel/control", {"action": "configure", "strategy": "speech"})
+        self.assertEqual(code, 400)
+        self.assertIn("error", err)
+
+        # Without sherpa-onnx + Silero VAD model, enabling speech filter is rejected clearly.
+        with patch.object(RecognitionModelManager, "core_ready", return_value=False):
+            code, err = self._post_json("/api/sentinel/control", {"action": "configure", "noise_filter_mode": "speech"})
+        self.assertEqual(code, 400)
+        self.assertIn("sherpa-onnx", err.get("error", "").lower())
+
+        status, _ctype, raw = self._get("/api/sentinel/recognition/models")
+        self.assertEqual(status, 200)
+        rec = json.loads(raw.decode("utf-8"))["recognition"]
+        self.assertEqual([m["id"] for m in rec["models"]], ["silero_vad"])
+        self.assertIn("install_cmd", rec)
+        self.assertIn("core_ready", rec)
+
+        # Schema documents concrete recognition config keys for self-describing clients.
+        sc_status, _sc_ctype, sc_raw = self._get("/api/schema")
+        self.assertEqual(sc_status, 200)
+        sc = json.loads(sc_raw.decode("utf-8"))
+        ctrl_ep = next(ep for ep in sc["endpoints"] if ep["path"] == "/api/sentinel/control")
+        self.assertIsInstance(ctrl_ep["body"]["recognition"], dict)
+        self.assertIn("min_vad_sec", ctrl_ep["body"]["recognition"])
+        self.assertNotIn("asr_enabled", ctrl_ep["body"]["recognition"])
+
+        # Passing {"model": null} to download falls back to "all" (not "None").
+        with patch.object(RecognitionModelManager, "missing_deps", return_value=["sherpa-onnx"]):
+            code, err = self._post_json("/api/sentinel/recognition/models/download", {"model": None})
+        self.assertEqual(code, 400)
+        self.assertNotIn("None", err.get("error", ""))
+        self.assertIn("sherpa-onnx", err.get("error", "").lower())
+
+        with patch.object(RecognitionModelManager, "core_ready", return_value=True):
+            try:
+                code, res = self._post_json(
+                    "/api/sentinel/control",
+                    {
+                        "action": "configure",
+                        "noise_filter_mode": "speech",
+                        "recognition": {"min_vad_sec": 0.5, "suppress_threshold": 3},
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(res["sentinel"]["noise_filter_mode"], "speech")
+                self.assertEqual(res["sentinel"]["noise_filter_label"], "组合语音识别")
+                self.assertAlmostEqual(res["sentinel"]["recognition"]["min_vad_sec"], 0.5)
+                self.assertEqual(res["sentinel"]["recognition"]["suppress_threshold"], 3)
+                code, err = self._post_json(
+                    "/api/sentinel/control", {"action": "configure", "recognition": {"asr_enabled": True}}
+                )
+                self.assertEqual(code, 400)
+            finally:
+                # Restore defaults for other tests sharing this engine.
+                code, res = self._post_json(
+                    "/api/sentinel/control",
+                    {
+                        "action": "configure",
+                        "noise_filter_mode": "balanced",
+                        "recognition": {"min_vad_sec": 0.8, "suppress_threshold": 2},
+                    },
+                )
+                self.assertEqual(code, 200)
+
     def test_ui_settings_and_removed_legacy_record_endpoint(self) -> None:
         code, res = self._post_json("/api/settings/ui", {"bandplan_enabled": False})
         self.assertEqual(code, 200)

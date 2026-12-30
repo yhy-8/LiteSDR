@@ -123,6 +123,18 @@ html, body {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding-top: 6px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted);
 }
+.rec-m-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 8px; background: #0f1620; border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.rec-dot {
+  width: 8px; height: 8px; border-radius: 50%; margin-top: 4px; flex-shrink: 0;
+  background: #475569;
+}
+.rec-dot.ok { background: var(--green); }
+.rec-dot.dl { background: var(--accent); }
+.rec-dot.err { background: var(--red); }
 .tb-sep { width: 1px; height: 14px; background: var(--border); margin: 0 2px; }
 /* Instant Minimal Hover Tooltips (used for topbar FFT info & generated audio AI denoise info) */
 .tip-wrap { position: relative; display: inline-flex; align-items: center; }

@@ -26,6 +26,8 @@ let sentFormInitialized = false;
 let sentCfgTimer = null;
 let activeSentSubTab = "archive";
 const sentArchiveCards = new Map();
+let recModelsState = null;
+let recPollTimer = null;
 
 export function resizeSentMini() {
   if (!sentMiniCanvas) return;
@@ -258,23 +260,173 @@ function updateStrategyUI(strat) {
   $("btnResetBaseline").style.display = key === "sudden" ? "" : "none";
 }
 
-function updateNoiseFilterUI(mode) {
+function isSpeechCoreReady() {
+  if (recModelsState) return !!recModelsState.core_ready;
+  return !!(state.sentinel && state.sentinel.recognition && state.sentinel.recognition.core_ready);
+}
+
+function renderRecognitionModels() {
+  const box = $("sentRecBox");
+  if (!box) return;
+  const mode = ($("sentNoiseFilter") && $("sentNoiseFilter").value) || "balanced";
+  if (mode !== "speech") {
+    box.style.display = "none";
+    return;
+  }
+  box.style.display = "flex";
+  const st = recModelsState;
+  const readyEl = $("sentRecReady");
+  if (!readyEl) return;
+  if (!st) {
+    readyEl.textContent = "检查中...";
+    readyEl.style.color = "var(--muted)";
+    return;
+  }
+  const hasMissingDeps = !!(st.missing_deps && st.missing_deps.length);
+  if (hasMissingDeps) {
+    readyEl.textContent = `缺 ${st.missing_deps.join("/")}`;
+    readyEl.style.color = "var(--amber)";
+  } else if (st.core_ready) {
+    readyEl.textContent = "✓ 已就绪";
+    readyEl.style.color = "var(--green)";
+  } else {
+    readyEl.textContent = "需下载核心模型";
+    readyEl.style.color = "var(--amber)";
+  }
+  const dep = $("sentRecDepHint");
+  if (dep) {
+    if (hasMissingDeps) {
+      dep.style.display = "flex";
+      const cmd = $("sentRecInstallCmd");
+      if (cmd) cmd.textContent = st.install_cmd || "pip install sherpa-onnx";
+    } else {
+      dep.style.display = "none";
+    }
+  }
+  const list = $("sentRecModelList");
+  if (!list) return;
+  list.innerHTML = "";
+  (st.models || []).forEach((m) => {
+    const row = document.createElement("div");
+    row.className = "rec-m-row";
+    let act = "";
+    let dotCls = "";
+    if (!m.deps_ok) {
+      act = `<span class="ai-m-miss">缺 ${escapeHtml((m.missing_deps || []).join("/"))}</span>`;
+    } else if (m.downloading) {
+      dotCls = " dl";
+      const pct = Math.max(2, Math.min(99, Math.round((m.progress || 0) * 100)));
+      const stageTxt = escapeHtml(m.stage || "下载中");
+      act = `<span style="font-size:10px;font-family:var(--mono);color:var(--accent);white-space:nowrap;">${stageTxt} ${pct}%</span><div class="ai-m-bar" style="width:68px;"><div class="ai-m-bar-fill" style="width:${pct}%"></div></div>`;
+    } else if (m.downloaded) {
+      dotCls = " ok";
+      act = `<span class="ai-m-ok">✓ 已就绪</span>`;
+    } else {
+      if (m.error) dotCls = " err";
+      act = `<button data-recdl="${escapeHtml(m.id)}" class="active" style="padding:2px 8px;font-size:11px;">⬇ 下载</button>`;
+    }
+    row.innerHTML = `
+      <div class="ai-p-left">
+        <span class="rec-dot${dotCls}"></span>
+        <div class="ai-m-info">
+          <div class="ai-m-name" style="font-size:12px;">${escapeHtml(m.name)}${m.required ? "" : " <span style=\"font-size:10px;color:var(--muted);\">（可选）</span>"}</div>
+          <div class="ai-m-desc" style="font-size:10.5px;">${escapeHtml(m.desc)} · ${m.size_mb} MB</div>
+          ${m.error ? `<div class="ai-m-err">${escapeHtml(m.error)}</div>` : ""}
+        </div>
+      </div>
+      <div class="ai-m-act" style="min-width:72px;">${act}</div>
+    `;
+    const btn = row.querySelector("button[data-recdl]");
+    if (btn) btn.onclick = (ev) => { ev.stopPropagation(); downloadRecognitionModel(m.id); };
+    list.appendChild(row);
+  });
+}
+
+function maybeActivateSpeech(notify = false) {
+  const sel = $("sentNoiseFilter");
+  if (!sel || sel.value !== "speech") return false;
+  if (!recModelsState || !recModelsState.core_ready) return false;
+  if (state.sentinel && state.sentinel.noise_filter_mode === "speech") return false;
+  schedulePushSentinelConfig();
+  if (notify) toast("✅ Silero VAD 已就绪，已自动启用「组合语音识别」");
+  return true;
+}
+
+async function refreshRecognitionModels() {
+  try {
+    const res = await api("/api/sentinel/recognition/models");
+    if (res.recognition) {
+      recModelsState = res.recognition;
+      renderRecognitionModels();
+      updateSentinelFoldSummaries();
+      if (recModelsState.any_downloading) startRecPoll();
+      maybeActivateSpeech(false);
+    }
+  } catch (_) {}
+}
+
+function startRecPoll() {
+  if (recPollTimer) return;
+  const prevCore = !!(recModelsState && recModelsState.core_ready);
+  recPollTimer = setInterval(async () => {
+    try {
+      const res = await api("/api/sentinel/recognition/models");
+      if (res.recognition) {
+        recModelsState = res.recognition;
+        renderRecognitionModels();
+        updateSentinelFoldSummaries();
+        if (!recModelsState.any_downloading) {
+          clearInterval(recPollTimer); recPollTimer = null;
+          const failed = (recModelsState.models || []).find((m) => m.error);
+          if (failed) {
+            toast(`模型 ${failed.name} 下载失败: ${failed.error}`);
+          } else if (!prevCore && recModelsState.core_ready) {
+            if (!maybeActivateSpeech(true)) toast("✅ Silero VAD 核心模型已就绪");
+          } else {
+            maybeActivateSpeech(false);
+          }
+        }
+      }
+    } catch (_) {
+      clearInterval(recPollTimer); recPollTimer = null;
+    }
+  }, 500);
+}
+
+async function downloadRecognitionModel(modelId) {
+  try {
+    const res = await api("/api/sentinel/recognition/models/download", { model: modelId });
+    if (res.recognition) {
+      recModelsState = res.recognition;
+      renderRecognitionModels();
+      if (recModelsState.any_downloading) startRecPoll();
+    }
+  } catch (e) { toast(e.message); }
+}
+
+function updateNoiseFilterUI(mode, { refresh = true } = {}) {
   const key = NOISE_FILTER_HINTS[mode] ? mode : "balanced";
   const hint = $("sentNoiseFilterHint");
   if (hint) hint.textContent = NOISE_FILTER_HINTS[key];
+  renderRecognitionModels();
+  if (key === "speech" && refresh) refreshRecognitionModels();
 }
 
 function renderSentinelSessionStats(s) {
   const el = $("sentSessionStats");
   if (!el) return;
   const cap = Number(s?.session_count || 0);
-  const blk = Number(s?.blocked_count || 0);
-  if (!s?.running && cap === 0 && blk === 0) {
+  const physBlk = Number(s?.blocked_count || 0);
+  const recDrop = Number(s?.recognition?.dropped_session || 0);
+  const totalBlk = physBlk + recDrop;
+  if (!s?.running && cap === 0 && totalBlk === 0) {
     el.textContent = "";
     return;
   }
-  el.textContent = blk > 0 ? `已录 ${cap} · 拦截 ${blk}` : `本次已录 ${cap}`;
-  el.title = `本次循环监听已捕获归档 ${cap} 条，物理体检拦截干扰/死载波 ${blk} 次`;
+  el.textContent = totalBlk > 0 ? `已录 ${cap} · 拦截 ${totalBlk}` : `本次已录 ${cap}`;
+  el.title = recDrop > 0
+    ? `本次已归档 ${cap} 条（物理体检拦截 ${physBlk} 次 · 非语音过滤 ${recDrop} 次）`
+    : `本次循环监听已捕获归档 ${cap} 条，物理体检拦截干扰/死载波 ${physBlk} 次`;
 }
 
 function renderSentinelLiveBwAndMode(s) {
@@ -319,11 +471,12 @@ function fmtShortBw(hz) {
 function updateSentinelFoldSummaries() {
   const modeMap = { patrol: "巡逻", monitor_span: "守候视宽", bookmarks: "收藏轮询" };
   const stratMap = { sudden: "突发", strong: "强信号", all_active: "全捕捉" };
-  const nfMap = { tag_only: "仅标注", balanced: "标准净化", strict: "严格纯净" };
+  const nfMap = { tag_only: "仅标注", balanced: "标准净化", strict: "严格纯净", speech: "语音识别" };
   const wm = $("sentMode").value || "patrol";
   const st = $("sentStrategy").value || "sudden";
   const nf = ($("sentNoiseFilter") && $("sentNoiseFilter").value) || "balanced";
-  $("foldMetaStrategy").textContent = `${modeMap[wm] || wm} · ${stratMap[st] || st} · ${nfMap[nf] || nf}`;
+  const nfLabel = (nf === "speech" && !isSpeechCoreReady()) ? "语音识别(待就绪)" : (nfMap[nf] || nf);
+  $("foldMetaStrategy").textContent = `${modeMap[wm] || wm} · ${stratMap[st] || st} · ${nfLabel}`;
 
   const hang = Number($("sentHangover").value) || 2.5;
   const maxR = Number($("sentMaxRec").value) || 60;
@@ -371,8 +524,9 @@ export function renderSentinelState(s, forceFormSync = false) {
     $("sentStrategy").value = strat;
     updateStrategyUI(strat);
     const nfm = NOISE_FILTER_HINTS[s.noise_filter_mode] ? s.noise_filter_mode : "balanced";
-    if ($("sentNoiseFilter")) $("sentNoiseFilter").value = nfm;
-    updateNoiseFilterUI(nfm);
+    const keepPendingSpeech = !!(recModelsState?.any_downloading && $("sentNoiseFilter")?.value === "speech");
+    if ($("sentNoiseFilter") && !keepPendingSpeech) $("sentNoiseFilter").value = nfm;
+    updateNoiseFilterUI(keepPendingSpeech ? "speech" : nfm);
     $("sentMode").value = s.watch_mode || "patrol";
     if (document.activeElement !== $("sentHangover")) $("sentHangover").value = String(s.hangover_sec ?? 2.5);
     if (document.activeElement !== $("sentMaxRec")) $("sentMaxRec").value = String(s.max_record_sec ?? 60);
@@ -391,10 +545,16 @@ function collectSentinelConfig() {
   });
   const activeModeBtn = $("sentModePills").querySelector("button.active");
   const cdVal = Number($("sentCooldown").value);
+  const selectedNf = ($("sentNoiseFilter") && $("sentNoiseFilter").value) || "balanced";
+  const effectiveNf = (selectedNf === "speech" && !isSpeechCoreReady())
+    ? ((state.sentinel && state.sentinel.noise_filter_mode && state.sentinel.noise_filter_mode !== "speech")
+      ? state.sentinel.noise_filter_mode
+      : "balanced")
+    : selectedNf;
   return {
     watch_mode: $("sentMode").value,
     strategy: $("sentStrategy").value,
-    noise_filter_mode: ($("sentNoiseFilter") && $("sentNoiseFilter").value) || "balanced",
+    noise_filter_mode: effectiveNf,
     monitor_audio: $("btnSentAudioToggle").classList.contains("active"),
     monitor_mode: activeModeBtn ? activeModeBtn.dataset.smode : "AUTO",
     hangover_sec: Number($("sentHangover").value) || 2.5,
@@ -435,6 +595,15 @@ function createSentinelEventCard(ev) {
     ? `<span class="health-badge ${escapeHtml(hInfo.tone)}" data-health-badge="1" style="cursor:help;">● ${escapeHtml(hInfo.text)}</span>`
     : "";
   const trigTag = tel.trigger_strategy ? `<span class="tag purple">${escapeHtml(tel.trigger_strategy)}</span>` : "";
+  const rec = tel.recognition || null;
+  let recHtml = "";
+  if (rec) {
+    if (rec.verdict === "error") {
+      recHtml = `<div style="font-size:11px;color:var(--amber);">⚠ 语音识别异常（已保留原生 IQ）${rec.reason ? ` · ${escapeHtml(rec.reason)}` : ""}</div>`;
+    } else {
+      recHtml = `<div style="font-size:11px;color:var(--muted);">🗣 语音 VAD ${Number(rec.vad_speech_sec || 0).toFixed(2)}s (${Math.round(Number(rec.vad_ratio || 0) * 100)}%) · ${escapeHtml(rec.modulation || "")}</div>`;
+    }
+  }
   const initAudioHtml = renderPreviewAudioHtml(ev.preview, false);
   card.innerHTML = `
     <div class="ev-head">
@@ -456,6 +625,7 @@ function createSentinelEventCard(ev) {
     <div style="font-family:var(--mono);font-size:11px;color:var(--muted);">
       自适 ${fmtCompactHz(Number(tel.auto_bw_hz || tel.detect_bw_hz))} · 占用带宽 ${(ev.occupied_bw_hz / 1000).toFixed(1)} kHz · 噪底 ${ev.noise_floor_db} dB · 平坦度 ${tel.spectral_flatness ?? '--'} · 占空比 ${tel.duty_cycle !== undefined ? Math.round(tel.duty_cycle * 100) + '%' : '--'}
     </div>
+    ${recHtml}
     ${buildSparklineSvg(tel.spectrum_preview_db)}
     <div class="ev-preview-bar">
       <span style="color:var(--muted);">试听:</span>
@@ -570,7 +740,27 @@ export function syncSentinelLiveBadges() {
 function initSentinelConfigControls() {
   $("sentStrategy").onchange = (e) => { updateStrategyUI(e.target.value); schedulePushSentinelConfig(); };
   if ($("sentNoiseFilter")) {
-    $("sentNoiseFilter").onchange = (e) => { updateNoiseFilterUI(e.target.value); schedulePushSentinelConfig(); };
+    $("sentNoiseFilter").onchange = async (e) => {
+      const mode = e.target.value;
+      updateNoiseFilterUI(mode, { refresh: false });
+      updateSentinelFoldSummaries();
+      if (mode === "speech") {
+        await refreshRecognitionModels();
+        if (!recModelsState || !recModelsState.core_ready) {
+          toast("组合语音识别需要可选依赖 sherpa-onnx 与 Silero VAD 模型，请先在下方安装/下载");
+          renderRecognitionModels();
+          return;
+        }
+      }
+      schedulePushSentinelConfig();
+    };
+  }
+  if ($("btnCopyRecCmd")) {
+    $("btnCopyRecCmd").onclick = async () => {
+      const cmd = ($("sentRecInstallCmd") && $("sentRecInstallCmd").textContent) || "pip install sherpa-onnx";
+      try { await navigator.clipboard.writeText(cmd); toast("已复制安装命令"); }
+      catch (_) { toast(cmd); }
+    };
   }
   $("sentMode").onchange = schedulePushSentinelConfig;
   attachSteppableNumInput($("sentHangover"), { min: 0.5, max: 30, step: 0.5, fineStep: 0.1, decimals: 1, onCommit: schedulePushSentinelConfig });
@@ -668,6 +858,11 @@ function initSentinelActions() {
   $("btnSentinelToggle").onclick = async () => {
     const running = isSentinelActive();
     try {
+      if (!running && $("sentNoiseFilter")?.value === "speech" && !isSpeechCoreReady()) {
+        $("foldSentStrategy").open = true;
+        toast("请先安装 sherpa-onnx 并下载 Silero VAD 核心模型，或切换其他过滤策略");
+        return;
+      }
       const cfg = collectSentinelConfig();
       if (!running && cfg.watch_mode === "patrol" && !cfg.bands.some((b) => b.enabled)) {
         $("foldSentBands").open = true;

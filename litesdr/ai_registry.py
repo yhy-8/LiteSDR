@@ -9,24 +9,10 @@ from __future__ import annotations
 import importlib.util
 import os
 import threading
-import urllib.request
 from typing import Any, Callable, Optional
 
 from . import PROJECT_ROOT
-
-
-def normalize_proxy_env() -> None:
-    """Normalize Clash/system `socks://` proxy URLs so huggingface_hub/httpx never crashes."""
-    if os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"):
-        for k in ("ALL_PROXY", "all_proxy"):
-            if os.environ.get(k, "").startswith("socks"):
-                os.environ.pop(k, None)
-    else:
-        for k in ("ALL_PROXY", "all_proxy"):
-            v = os.environ.get(k, "")
-            if v.startswith("socks://"):
-                os.environ[k] = "socks5://" + v[len("socks://") :]
-
+from .model_download import download_http_file, normalize_proxy_env
 
 normalize_proxy_env()
 
@@ -251,46 +237,18 @@ class ModelDownloadManager:
             self._dl_state[mid].update(kwargs)
 
     def _download_http_with_mirrors(self, mid: str, urls: tuple[str, ...], dst_path: str, min_bytes: int) -> None:
-        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-        tmp_path = dst_path + ".tmp"
-        last_exc: Optional[Exception] = None
-
-        for url in urls:
-            for attempt in range(2):
-                try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "LiteSDR/1.0"})
-                    self._set_dl(mid, stage="正在连接...", progress=0.02, error=None)
-                    with urllib.request.urlopen(req, timeout=45) as resp:
-                        total = int(resp.headers.get("Content-Length") or 0)
-                        downloaded = 0
-                        self._set_dl(mid, stage="下载中...", total_bytes=total)
-                        with open(tmp_path, "wb") as f:
-                            while True:
-                                chunk = resp.read(262_144)
-                                if not chunk:
-                                    break
-                                f.write(chunk)
-                                downloaded += len(chunk)
-                                if total > 0:
-                                    prog = min(0.95, downloaded / float(total))
-                                else:
-                                    est = max(1.0, float(MODEL_SPECS[mid]["size_mb"]) * 1024 * 1024)
-                                    prog = min(0.92, downloaded / est)
-                                self._set_dl(mid, downloaded_bytes=downloaded, progress=prog)
-                    if os.path.getsize(tmp_path) < min_bytes:
-                        raise RuntimeError("下载的文件不完整或为空")
-                    os.replace(tmp_path, dst_path)
-                    return
-                except Exception as exc:
-                    last_exc = exc
-                    try:
-                        if os.path.exists(tmp_path):
-                            os.remove(tmp_path)
-                    except OSError:
-                        pass
-                    if attempt == 0:
-                        self._set_dl(mid, stage="重试连接...")
-        raise last_exc or RuntimeError("下载失败")
+        est = int(max(1.0, float(MODEL_SPECS[mid]["size_mb"]) * 1024 * 1024))
+        download_http_file(
+            urls,
+            dst_path,
+            min_bytes,
+            timeout=45.0,
+            estimated_bytes=est,
+            progress_lo=0.02,
+            progress_hi=0.95,
+            on_stage=lambda s: self._set_dl(mid, stage=s, error=None),
+            on_progress=lambda p, d, t: self._set_dl(mid, progress=p, downloaded_bytes=d, total_bytes=t),
+        )
 
     def _download_worker(self, model_ids: list[str]) -> None:
         for mid in model_ids:

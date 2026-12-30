@@ -38,6 +38,14 @@ from .gpu_ai import render_demod_preview_wav
 from .recording_store import complex_to_ci16_bytes
 from .sdr_device import SDRDeviceError
 from .sentinel_baseline import DEFAULT_BASELINE_TOL_HZ, DEFAULT_BUCKET_HZ, SentinelBaselineTracker
+from .recognition_models import RecognitionModelManager
+from .sentinel_recognition import (
+    PREVIEW_SR,
+    SpeechDetector,
+    merge_recognition_config,
+    recognize_capture,
+    write_preview_wav,
+)
 from .sentinel_store import EventStore, build_patrol_band, load_sigmf_iq, normalize_patrol_bands
 from .settings_store import DEFAULT_PATROL_BANDS, SettingsStore, get_default_settings
 from .signal_inspector import inspect_signal_physics, inspect_wideband_candidate
@@ -56,6 +64,7 @@ NOISE_FILTER_LABELS = {
     "tag_only": "仅标注",
     "balanced": "标准净化",
     "strict": "严格纯净",
+    "speech": "组合语音识别",
 }
 VALID_NOISE_FILTER_MODES = tuple(NOISE_FILTER_LABELS.keys())
 VALID_MONITOR_MODES = ("AUTO", "WFM", "NFM", "AM", "USB", "LSB", "CW")
@@ -68,6 +77,7 @@ _CHUNK_MARGIN_RATIO = 0.12
 _FALSE_TRIGGER_WINDOW_SEC = 0.45
 _MID_AUDIT_ELAPSED_SEC = 1.5
 _PHYSICS_FILTER_COOLDOWN_SEC = 120.0
+_RECOGNITION_MAX_SEC = 120.0
 _TELEMETRY_MAX_SAMPLES = 720_000
 _TIMELINE_MAX_POINTS = 240
 _TIMELINE_INTERVAL_SEC = 0.25
@@ -136,6 +146,8 @@ class SentinelAgent:
         self.ai = ai
         self.store = EventStore(data_dir)
         self.settings = settings
+        self.recognition_models = RecognitionModelManager()
+        self.recognition_cfg: dict[str, Any] = merge_recognition_config(None, None)
 
         self.running = False
         self.watch_mode = "patrol"  # "patrol" | "monitor_span" | "bookmarks"
@@ -149,7 +161,7 @@ class SentinelAgent:
 
         # Mutually exclusive RF trigger strategy: "sudden" | "strong" | "all_active"
         self.strategy: str = "sudden"
-        # Orthogonal physics-based noise filter mode: "tag_only" | "balanced" | "strict"
+        # Orthogonal signal filter mode: "tag_only" | "balanced" | "strict" | "speech"
         self.noise_filter_mode: str = "balanced"
         self.monitor_audio: bool = True           # Play live demodulated audio when locked & recording
         self.monitor_mode: str = "AUTO"           # "AUTO" | "WFM" | "NFM" | "AM" | "USB" | "LSB" | "CW"
@@ -168,6 +180,12 @@ class SentinelAgent:
         self._recording_snr_db: float = 0.0
         self._events_captured_session: int = 0
         self._blocked_count_session: int = 0
+        self._recognition_detector: Optional[SpeechDetector] = None
+        self._recognition_detector_key: Optional[str] = None
+        self._recognition_vad_backend: str = ""
+        self._recognition_kept_session: int = 0
+        self._recognition_dropped_session: int = 0
+        self._recognition_rejects: dict[int, int] = {}
 
         self._stop_evt = threading.Event()
         self._skip_evt = threading.Event()
@@ -220,6 +238,74 @@ class SentinelAgent:
             return self.settings.get_section("ui").get("custom_bandplan")
         return None
 
+    def get_recognition_models_status(self) -> dict[str, Any]:
+        return self.recognition_models.status()
+
+    def start_recognition_model_download(self, model_id: str = "all") -> dict[str, Any]:
+        self.recognition_models.start_download(model_id)
+        return self.recognition_models.status()
+
+    def _get_recognition_detector(self) -> tuple[SpeechDetector, dict[str, Any]]:
+        with self._lock:
+            cfg = dict(self.recognition_cfg)
+            cached_det = self._recognition_detector
+            cached_key = self._recognition_detector_key
+        if not self.recognition_models.core_ready():
+            raise RuntimeError("组合语音识别需要可选依赖 sherpa-onnx 与 Silero VAD 模型，请先下载并安装")
+        vad_path = self.recognition_models.vad_model_path()
+        if cached_det is not None and cached_key == vad_path:
+            return cached_det, cfg
+        # Construct outside self._lock (imports sherpa_onnx and touches filesystem).
+        new_det = SpeechDetector(vad_path)
+        with self._lock:
+            if self._recognition_detector is None or self._recognition_detector_key != vad_path:
+                self._recognition_detector = new_det
+                self._recognition_detector_key = vad_path
+            det = self._recognition_detector
+        return det, cfg
+
+    def _run_recognition(
+        self, iq_path: str, sample_rate_hz: int, telemetry: dict[str, Any]
+    ) -> tuple[dict[str, Any], Optional[np.ndarray]]:
+        vad_be = "unavailable"
+        try:
+            detector, cfg = self._get_recognition_detector()
+            vad_be = detector.vad_backend
+            max_samples = int(sample_rate_hz * _RECOGNITION_MAX_SEC) if sample_rate_hz > 0 else None
+            iq = load_sigmf_iq(iq_path, max_samples=max_samples)
+            result = recognize_capture(iq, sample_rate_hz, cfg, detector, telemetry=telemetry)
+        except Exception as exc:
+            result = {
+                "verdict": "error",
+                "category": "recognition_error",
+                "reason": f"recognition error: {exc}",
+                "vad_backend": vad_be,
+                "_audio48": None,
+            }
+        with self._lock:
+            self._recognition_vad_backend = str(result.get("vad_backend") or "")
+        audio48 = result.pop("_audio48", None)
+        return result, audio48
+
+    def _handle_recognition_drop(self, freq_hz: int, tol_hz: int) -> None:
+        with self._lock:
+            cfg = dict(self.recognition_cfg)
+            key = int(round(int(freq_hz) / 12_500.0)) * 12_500
+            count = self._recognition_rejects.get(key, 0) + 1
+            threshold = int(cfg.get("suppress_threshold", 2))
+            if count >= threshold:
+                self._recognition_rejects.pop(key, None)
+                self._tracker.mark_cooldown(
+                    key,
+                    float(cfg.get("suppress_sec", 1800.0)),
+                    tol_hz=max(int(tol_hz), 15_000),
+                )
+            else:
+                self._recognition_rejects[key] = count
+                if len(self._recognition_rejects) > 512:
+                    oldest = next(iter(self._recognition_rejects))
+                    self._recognition_rejects.pop(oldest, None)
+
     def resolve_monitor_mode(self, freq_hz: Optional[int] = None) -> str:
         with self._lock:
             mm = self.monitor_mode
@@ -243,6 +329,7 @@ class SentinelAgent:
             "hangover_sec": self.hangover_sec,
             "max_record_sec": self.max_record_sec,
             "cooldown_sec": self.cooldown_sec,
+            "recognition": dict(self.recognition_cfg),
         }
 
     def _persist_config_snapshot(self, snap: dict[str, Any]) -> None:
@@ -267,6 +354,12 @@ class SentinelAgent:
                 self.max_record_sec = max(5.0, min(600.0, float(cfg["max_record_sec"])))
             if cfg.get("cooldown_sec") is not None:
                 self.cooldown_sec = max(0.0, min(600.0, float(cfg["cooldown_sec"])))
+            if cfg.get("recognition") is not None:
+                patch = cfg["recognition"]
+                if isinstance(patch, dict):
+                    allowed = set(self.recognition_cfg.keys())
+                    patch = {k: v for k, v in patch.items() if k in allowed}
+                self.recognition_cfg = merge_recognition_config(self.recognition_cfg, patch)
 
             if cfg.get("monitor_audio") is not None:
                 new_ma = bool(cfg["monitor_audio"])
@@ -288,6 +381,8 @@ class SentinelAgent:
 
             nfm = cfg.get("noise_filter_mode")
             if nfm in VALID_NOISE_FILTER_MODES:
+                if nfm == "speech" and not self.recognition_models.core_ready():
+                    nfm = "balanced"
                 self.noise_filter_mode = str(nfm)
 
             if persist:
@@ -316,6 +411,7 @@ class SentinelAgent:
 
     def _clear_baseline_locked(self) -> None:
         self._tracker.clear()
+        self._recognition_rejects.clear()
 
     def _get_live_auto_stats(self, running: bool, cached_auto: dict[str, Any]) -> dict[str, Any]:
         """Return the latest auto-analyzed thresholds, falling back to live spectrum when idle."""
@@ -361,6 +457,10 @@ class SentinelAgent:
                 "bands": [dict(b) for b in self.bands],
             }
             cached_auto = self._tracker.get_auto_stats_snapshot()
+            rec_cfg = dict(self.recognition_cfg)
+            rec_kept = self._recognition_kept_session
+            rec_dropped = self._recognition_dropped_session
+            rec_vad_be = self._recognition_vad_backend
 
         if snap["running"]:
             snap["active_demod_mode"] = self.engine.demod.mode
@@ -370,6 +470,14 @@ class SentinelAgent:
             snap["active_demod_bw_hz"] = None
         snap["auto_analysis"] = self._get_live_auto_stats(snap["running"], cached_auto)
         snap["ignores"] = self.store.list_ignores()
+        core_ready = self.recognition_models.core_ready()
+        snap["recognition"] = {
+            **rec_cfg,
+            "kept_session": rec_kept,
+            "dropped_session": rec_dropped,
+            "vad_backend": rec_vad_be or ("silero" if core_ready else "unavailable"),
+            "core_ready": core_ready,
+        }
         return snap
 
     def configure(
@@ -383,6 +491,7 @@ class SentinelAgent:
         hangover_sec: Optional[float] = None,
         max_record_sec: Optional[float] = None,
         cooldown_sec: Optional[float] = None,
+        recognition: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if watch_mode is not None:
@@ -394,6 +503,8 @@ class SentinelAgent:
         if noise_filter_mode is not None:
             if noise_filter_mode not in VALID_NOISE_FILTER_MODES:
                 raise ValueError(f"Unsupported noise_filter_mode: {noise_filter_mode}")
+            if noise_filter_mode == "speech" and not self.recognition_models.core_ready():
+                raise ValueError("组合语音识别需要可选依赖 sherpa-onnx 与 Silero VAD 模型，请先在面板中安装/下载")
             payload["noise_filter_mode"] = noise_filter_mode
         if monitor_audio is not None:
             payload["monitor_audio"] = bool(monitor_audio)
@@ -410,6 +521,10 @@ class SentinelAgent:
             payload["max_record_sec"] = max_record_sec
         if cooldown_sec is not None:
             payload["cooldown_sec"] = cooldown_sec
+        if recognition is not None:
+            with self._lock:
+                cur_rec = dict(self.recognition_cfg)
+            payload["recognition"] = merge_recognition_config(cur_rec, recognition)
 
         self._apply_config_dict(payload, persist=True)
         return self.get_status()
@@ -499,8 +614,12 @@ class SentinelAgent:
             if self.engine.sdr is None:
                 raise RuntimeError("未检测到 SDR 设备，请插入 RTL-SDR 并连接后再启动循环监听")
             watch_mode = self.watch_mode
+            noise_filter_mode = self.noise_filter_mode
             if watch_mode == "patrol" and not any(b.get("enabled") for b in self.bands):
                 raise ValueError("请先勾选至少一个巡逻频段，或添加自定义频段")
+
+        if noise_filter_mode == "speech" and not self.recognition_models.core_ready():
+            raise ValueError("组合语音识别需要可选依赖 sherpa-onnx 与 Silero VAD 模型，请先在面板中安装/下载")
 
         if watch_mode == "bookmarks" and not self.engine.bookmarks.to_dicts():
             raise ValueError("收藏夹为空，请先收藏频点或切换其他监听方式")
@@ -516,6 +635,8 @@ class SentinelAgent:
             self._clear_baseline_locked()
             self._events_captured_session = 0
             self._blocked_count_session = 0
+            self._recognition_kept_session = 0
+            self._recognition_dropped_session = 0
             self.running = True
             self._phase = "scanning"
             self._recording_sec = 0.0
@@ -808,12 +929,12 @@ class SentinelAgent:
                             telemetry_buf.append(bb.copy())
                             telemetry_samples += bb.size
 
-                    # Stage-2 1.5s mid-capture physical audit (balanced / strict modes)
+                    # Stage-2 1.5s mid-capture physical audit (balanced / strict / speech modes)
                     if (
                         confirmed_active
                         and not mid_audited
                         and elapsed >= _MID_AUDIT_ELAPSED_SEC
-                        and self.noise_filter_mode in ("balanced", "strict")
+                        and self.noise_filter_mode in ("balanced", "strict", "speech")
                         and telemetry_buf
                     ):
                         mid_audited = True
@@ -841,7 +962,7 @@ class SentinelAgent:
                             conf = int(mid_h.get("confidence", 0))
                             is_bm = band_key == "bookmarks"
                             reject = False
-                            if self.noise_filter_mode == "balanced":
+                            if self.noise_filter_mode in ("balanced", "speech"):
                                 if (verdict == "interference" and conf >= 80) or (
                                     verdict == "carrier" and conf >= 80 and not is_bm
                                 ):
@@ -1110,6 +1231,33 @@ class SentinelAgent:
             self._tracker.upsert(freq_hz, snr_db_max, band_key)
 
         telemetry["end_reason"] = end_reason
+        recognition: Optional[dict[str, Any]] = None
+        recognition_audio: Optional[np.ndarray] = None
+        with self._lock:
+            use_recognition = self.noise_filter_mode == "speech"
+        if use_recognition and end_reason != "user_stopped":
+            self._status_text = f"🗣 语音识别中 {freq_hz/1e6:.4f}M..."
+            recognition, recognition_audio = self._run_recognition(iq_path, actual_cap_sr, telemetry)
+            verdict = str(recognition.get("verdict") or "")
+            if verdict == "error":
+                # Keep the already physics-validated IQ on runtime/model error; never penalize frequency.
+                telemetry["recognition"] = {
+                    k: v for k, v in recognition.items() if not str(k).startswith("_")
+                }
+                recognition_audio = None
+            elif verdict != "speech":
+                self.store._remove_file_quietly(iq_path)
+                with self._lock:
+                    self._recognition_dropped_session += 1
+                self._handle_recognition_drop(freq_hz, tol_hz)
+                category = str(recognition.get("category") or verdict or "non-speech")
+                self._status_text = f"🗣 非语音丢弃 {freq_hz/1e6:.4f}M ({category})"
+                return
+            else:
+                telemetry["recognition"] = {
+                    k: v for k, v in recognition.items() if not str(k).startswith("_")
+                }
+
         info = self.engine.info
         sigmf_meta = {
             "global": {
@@ -1136,7 +1284,7 @@ class SentinelAgent:
             json.dump(sigmf_meta, fm, ensure_ascii=False, indent=2)
 
         file_size = os.path.getsize(iq_path) if os.path.isfile(iq_path) else 0
-        self.store.add_capture(
+        ev = self.store.add_capture(
             created_at=ts_start_str,
             ended_at=time.strftime("%Y-%m-%d %H:%M:%S"),
             freq_hz=freq_hz,
@@ -1152,8 +1300,37 @@ class SentinelAgent:
             file_size_bytes=file_size,
             telemetry=telemetry,
         )
+        if recognition is not None and recognition.get("verdict") == "speech":
+            if recognition_audio is not None:
+                clip_path = os.path.join(self.store.clips_dir, self.store.clip_filename(str(ev["id"])))
+                ev_id_str = str(ev["id"])
+                try:
+                    write_preview_wav(
+                        clip_path,
+                        recognition_audio,
+                        on_before_replace=lambda nframes: self.store.set_event_preview(
+                            ev_id_str,
+                            {
+                                "mode": str(recognition.get("modulation") or mode_u),
+                                "bandwidth_hz": int(recognition.get("bandwidth_hz") or auto_bw_hz),
+                                "denoise": False,
+                                "denoise_profile": "",
+                                "denoise_strength": 0.0,
+                                "duration_sec": round(nframes / float(PREVIEW_SR), 2),
+                            },
+                        ),
+                    )
+                except Exception:
+                    self.store._remove_file_quietly(clip_path)
+            with self._lock:
+                self._recognition_kept_session += 1
         self._events_captured_session += 1
-        self._status_text = f"✅ 已录 {freq_hz/1e6:.4f}M ({duration_sec:.1f}s)"
+        if recognition is not None and recognition.get("verdict") == "speech":
+            self._status_text = f"🗣 已录语音 {freq_hz/1e6:.4f}M ({duration_sec:.1f}s)"
+        elif recognition is not None and recognition.get("verdict") == "error":
+            self._status_text = f"⚠ 语音识别异常，已保留原 IQ {freq_hz/1e6:.4f}M"
+        else:
+            self._status_text = f"✅ 已录 {freq_hz/1e6:.4f}M ({duration_sec:.1f}s)"
 
     def demodulate_capture_preview(
         self,
@@ -1192,6 +1369,17 @@ class SentinelAgent:
 
         tag = self.store.clip_filename(key)
         out_path = os.path.join(self.store.clips_dir, tag)
+        rec_meta = ev["telemetry"].get("recognition")
+        vfo_off = 0.0
+        if (
+            isinstance(rec_meta, dict)
+            and str(rec_meta.get("modulation") or "").upper() == mode_u
+            and rec_meta.get("vfo_offset_hz")
+        ):
+            try:
+                vfo_off = float(rec_meta["vfo_offset_hz"])
+            except (TypeError, ValueError):
+                vfo_off = 0.0
 
         # Denoise and write to temp file BEFORE removing old clips, then atomically replace
         n_frames, used_bw, eff_strength, prof_label = render_demod_preview_wav(
@@ -1200,7 +1388,7 @@ class SentinelAgent:
             out_path,
             mode=mode_u,
             bandwidth_hz=eff_bw,
-            vfo_offset_hz=0.0,
+            vfo_offset_hz=vfo_off,
             denoise=bool(denoise),
             denoise_profile=denoise_profile,
             denoise_strength=denoise_strength,
