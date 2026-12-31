@@ -227,6 +227,8 @@ def sweep_rf_band(
     *,
     step_hz: int = 100_000,
     fixed_snr_db: Optional[float] = 8.0,
+    manual_floor_db: Optional[float] = None,
+    manual_snr_db: Optional[float] = None,
     snr_scale: float = 1.0,
     restore_prev: bool = True,
     should_abort: Optional[Callable[[], bool]] = None,
@@ -235,8 +237,9 @@ def sweep_rf_band(
 ) -> tuple[list[dict[str, Any]], dict[str, float], int]:
     """Sweep [start_hz, end_hz] with the hardware lock held by the caller.
 
-    When `fixed_snr_db` is None, runs automatic per-window CFAR/MAD noise-floor analysis.
-    Returns `(merged_peaks, aggregate_stats, last_center_hz)`.
+    When `fixed_snr_db` is None, runs automatic per-window CFAR/MAD noise-floor analysis;
+    `manual_floor_db` / `manual_snr_db` optionally override the detection reference while keeping
+    auto noise diagnostics in returned stats. Returns `(merged_peaks, aggregate_stats, last_center_hz)`.
     """
     lo = max(info.freq_min_hz, min(int(start_hz), int(end_hz)))
     hi = min(info.freq_max_hz, max(int(start_hz), int(end_hz)))
@@ -291,9 +294,14 @@ def sweep_rf_band(
                 if use_auto:
                     wstats = analyze_spectrum_thresholds(inner)
                     win_stats_list.append(wstats)
-                    floor_db = wstats["floor_db"]
-                    req_snr = max(4.5, wstats["auto_snr_db"] * float(snr_scale))
-                    req_pk = max(-108.0, floor_db + req_snr)
+                    floor_db = float(manual_floor_db) if manual_floor_db is not None else wstats["floor_db"]
+                    if manual_snr_db is not None:
+                        ms = max(3.0, min(30.0, float(manual_snr_db)))
+                        req_snr = max(3.0, ms * float(snr_scale))
+                        req_pk = floor_db + req_snr
+                    else:
+                        req_snr = max(4.5, wstats["auto_snr_db"] * float(snr_scale))
+                        req_pk = max(-108.0, floor_db + req_snr)
                 else:
                     wstats = None
                     floor_db = float(np.percentile(inner, 25))

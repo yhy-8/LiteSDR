@@ -288,14 +288,29 @@
           </div>
         </div>
 
-        <!-- Automatic CFAR Threshold Readout (Single-line steady display) -->
+        <!-- Threshold Analysis & Manual Override (Auto CFAR or manual SNR with live floor) -->
         <div class="ai-card" style="gap:3px;padding:7px 9px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:nowrap;">
-            <span style="font-size:11px;font-weight:700;color:var(--accent);white-space:nowrap;">📊 自动门限分析</span>
-            <span id="sentAutoSource" style="font-family:var(--mono);font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">实时分析</span>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:5px;flex-wrap:nowrap;">
+            <span style="font-size:11px;font-weight:700;color:var(--accent);white-space:nowrap;">📊 门限分析</span>
+            <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+              <span id="sentAutoSource" style="font-family:var(--mono);font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:85px;">实时分析</span>
+              <select id="sentThresholdMode" style="width:auto;padding:1px 4px;font-size:10.5px;" title="自动：按频段底噪波动实时计算；手动：固定底噪、门限与强门限">
+                <option value="auto">自动</option>
+                <option value="manual">手动</option>
+              </select>
+            </div>
           </div>
-          <div id="sentAutoMetrics" style="font-family:var(--mono);font-size:11px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="按频段实时统计噪底与波动(MAD)，自动计算 SNR 门限与功率下限">
+          <div id="sentAutoMetrics" style="font-family:var(--mono);font-size:11px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="按频段实时统计噪底与波动(MAD)，自动计算或使用手动底噪/门限/强门限">
             底噪 -- · 门限 +-- · 强 +-- dB
+          </div>
+          <div id="sentThresholdInputs" style="display:none;grid-template-columns:auto minmax(0,1fr) auto minmax(0,1fr) auto minmax(0,1fr) auto;align-items:center;gap:4px;font-size:10px;color:var(--muted);min-width:0;">
+            <span>底噪</span>
+            <input id="sentManualFloor" class="free-num" type="number" min="-120" max="-10" step="1" value="-90" style="width:100%;min-width:0;padding:1px 4px;font-size:10.5px;text-align:right;" title="手动底噪基准 (dB)：直接输入或滚轮/↑↓调整 (Shift 微调 0.5 dB)">
+            <span>门限+</span>
+            <input id="sentManualSnr" class="free-num" type="number" min="3" max="30" step="0.5" value="9" style="width:100%;min-width:0;padding:1px 4px;font-size:10.5px;text-align:right;" title="手动 SNR 门限 (dB)：直接输入或滚轮/↑↓调整 (Shift 微调 0.1 dB)">
+            <span>强+</span>
+            <input id="sentManualStrong" class="free-num" type="number" min="3" max="40" step="0.5" value="14" style="width:100%;min-width:0;padding:1px 4px;font-size:10.5px;text-align:right;" title="手动强信号门限 (dB，自动不低于门限)：直接输入或滚轮/↑/↓调整 (Shift 微调 0.1 dB)">
+            <span>dB</span>
           </div>
         </div>
 

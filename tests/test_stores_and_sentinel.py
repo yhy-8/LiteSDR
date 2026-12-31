@@ -272,6 +272,109 @@ class StoresAndSentinelTest(unittest.TestCase):
         self.assertTrue(tr.in_cooldown(108_010_000, tol_hz=10_000, now=1050.0))
         self.assertFalse(tr.in_cooldown(108_010_000, tol_hz=10_000, now=1125.0))
 
+    def test_sentinel_manual_threshold_config_override_and_trigger(self) -> None:
+        class _DummyEngine:
+            tuned_freq_hz = 100_000_000
+            info = None
+            sdr = None
+            demod = SimpleNamespace(mode="NFM", bandwidth_hz=12_500)
+
+            def get_latest_spectrum(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = os.path.join(tmp, "settings.json")
+            store = SettingsStore(path=settings_path, persist=True)
+            self.assertEqual(store.get_section("sentinel")["threshold_mode"], "auto")
+            self.assertIsNone(store.get_section("sentinel")["manual_floor_db"])
+            self.assertEqual(store.get_section("sentinel")["manual_snr_db"], 9.0)
+            self.assertEqual(store.get_section("sentinel")["manual_strong_snr_db"], 14.0)
+
+            agent = SentinelAgent(_DummyEngine(), None, tmp, settings=store)  # type: ignore[arg-type]
+            st = agent.get_status()
+            self.assertEqual(st["threshold_mode"], "auto")
+            self.assertIsNone(st["manual_floor_db"])
+            self.assertEqual((st["manual_snr_db"], st["manual_strong_snr_db"]), (9.0, 14.0))
+
+            st = agent.configure(
+                threshold_mode="manual",
+                manual_floor_db=-82.0,
+                manual_snr_db=12.5,
+                manual_strong_snr_db=18.0,
+            )
+            self.assertEqual(st["threshold_mode"], "manual")
+            self.assertEqual((st["manual_floor_db"], st["manual_snr_db"], st["manual_strong_snr_db"]), (-82.0, 12.5, 18.0))
+            self.assertEqual(st["auto_analysis"]["threshold_mode"], "manual")
+            self.assertEqual(st["auto_analysis"]["floor_db"], -82.0)
+            self.assertEqual(st["auto_analysis"]["auto_snr_db"], 12.5)
+            self.assertEqual(st["auto_analysis"]["strong_snr_db"], 18.0)
+            self.assertEqual(st["auto_analysis"]["auto_min_peak_db"], -69.5)
+            self.assertEqual(st["auto_analysis"]["strong_min_peak_db"], -64.0)
+
+            # Persisted through settings store
+            reloaded = SettingsStore(path=settings_path, persist=True)
+            self.assertEqual(reloaded.get_section("sentinel")["threshold_mode"], "manual")
+            self.assertEqual(reloaded.get_section("sentinel")["manual_floor_db"], -82.0)
+            self.assertEqual(reloaded.get_section("sentinel")["manual_snr_db"], 12.5)
+            self.assertEqual(reloaded.get_section("sentinel")["manual_strong_snr_db"], 18.0)
+
+            # Factory reset also clears the optional fixed floor override back to live-follow mode.
+            reset_st = agent.reset_settings()
+            self.assertEqual(reset_st["threshold_mode"], "auto")
+            self.assertIsNone(reset_st["manual_floor_db"])
+            self.assertEqual((reset_st["manual_snr_db"], reset_st["manual_strong_snr_db"]), (9.0, 14.0))
+            agent.configure(threshold_mode="manual", manual_floor_db=-82.0, manual_snr_db=12.5, manual_strong_snr_db=18.0)
+
+            # Values are clamped and strong threshold is never below normal threshold
+            self.assertEqual(agent.configure(manual_floor_db=99)["manual_floor_db"], -10.0)
+            self.assertEqual(agent.configure(manual_floor_db=-999)["manual_floor_db"], -120.0)
+            self.assertEqual(agent.configure(manual_snr_db=99)["manual_snr_db"], 30.0)
+            self.assertEqual(agent.configure(manual_strong_snr_db=99)["manual_strong_snr_db"], 40.0)
+            clamped = agent.configure(manual_snr_db=15.0, manual_strong_snr_db=5.0)
+            self.assertEqual(clamped["manual_strong_snr_db"], 15.0)
+            with self.assertRaises(ValueError):
+                agent.configure(threshold_mode="bogus")
+            with self.assertRaises(ValueError):
+                agent.configure(manual_floor_db="bad")
+            with self.assertRaises(ValueError):
+                agent.configure(manual_snr_db="not-number")
+            with self.assertRaises(ValueError):
+                agent.configure(manual_strong_snr_db="not-number")
+
+            # Trigger uses manual floor/SNR/strong independently
+            agent.configure(
+                strategy="all_active",
+                threshold_mode="auto",
+                manual_floor_db=-90.0,
+                manual_snr_db=12.5,
+                manual_strong_snr_db=18.0,
+            )
+            rf_stats = {
+                "floor_db": -90.0,
+                "auto_snr_db": 8.0,
+                "strong_snr_db": 13.0,
+                "auto_min_peak_db": -82.0,
+                "strong_min_peak_db": -77.0,
+            }
+            ok, _tag = agent._should_trigger_candidate(108_000_000, -79.0, 11.0, rf_stats, "band")
+            self.assertTrue(ok)
+            agent.configure(threshold_mode="manual")
+            eff = agent._effective_rf_stats(rf_stats)
+            self.assertEqual(eff["floor_db"], -90.0)
+            self.assertEqual(eff["auto_snr_db"], 12.5)
+            self.assertEqual(eff["strong_snr_db"], 18.0)
+            self.assertEqual(eff["auto_min_peak_db"], -77.5)
+            self.assertEqual(eff["strong_min_peak_db"], -72.0)
+            ok, _tag = agent._should_trigger_candidate(108_000_000, -79.0, 11.0, rf_stats, "band")
+            self.assertFalse(ok)
+            ok, _tag = agent._should_trigger_candidate(108_000_000, -77.0, 13.0, rf_stats, "band")
+            self.assertTrue(ok)
+            agent.configure(manual_floor_db=-85.0)
+            ok, _tag = agent._should_trigger_candidate(108_000_000, -74.0, 13.0, rf_stats, "band")
+            self.assertFalse(ok)
+            ok, _tag = agent._should_trigger_candidate(108_000_000, -72.0, 13.0, rf_stats, "band")
+            self.assertTrue(ok)
+
     def test_sentinel_stage1_filtering_never_pollutes_permanent_ignore_list(self) -> None:
         class _DummyEngine:
             tuned_freq_hz = 100_000_000

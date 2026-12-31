@@ -11,10 +11,12 @@ from litesdr.band_scanner import (
     estimate_adaptive_bandwidth,
     extract_spectrum_peaks,
     measure_peak_local_metrics,
+    sweep_rf_band,
 )
 from litesdr.bandplan import lookup_bandplan
 from litesdr.bookmarks import format_frequency, parse_frequency
 from litesdr.dsp import MODES, Demodulator, SpectrumAnalyzer, compute_avg_psd_power
+from litesdr.sdr_device import DeviceInfo
 from litesdr.signal_inspector import _check_bandplan_prior
 
 
@@ -89,6 +91,50 @@ class DspAndScannerTest(unittest.TestCase):
         found_freqs = [p["freq_hz"] for p in peaks]
         self.assertTrue(any(abs(f - 100_200_000) <= 3_000 for f in found_freqs))
         self.assertTrue(any(abs(f - 99_650_000) <= 3_000 for f in found_freqs))
+
+    def test_sweep_manual_snr_override_keeps_auto_noise_stats(self) -> None:
+        class _FakeSDR:
+            def __init__(self, iq: np.ndarray) -> None:
+                self.center_freq_hz = 144_000_000
+                self.sample_rate_hz = 2_400_000
+                self._iq = iq
+
+            def set_center_freq(self, freq_hz: int) -> None:
+                self.center_freq_hz = int(freq_hz)
+
+            def read_iq(self, _num_samples: int = 32768) -> np.ndarray:
+                return self._iq
+
+        sr = 2_400_000
+        n = 65_536
+        rng = np.random.default_rng(5)
+        t = np.arange(n, dtype=np.float64) / sr
+        iq = (
+            0.02 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+            + 0.02 * np.exp(2j * np.pi * 120_000.0 * t)
+        ).astype(np.complex64)
+        info = DeviceInfo(
+            "fake", "fake", "fake", 50_000_000, 1_766_000_000, sr, False, False, []
+        )
+        low_peaks, low_stats, _ = sweep_rf_band(
+            _FakeSDR(iq), info, 144_000_000, 145_000_000,
+            step_hz=25_000, fixed_snr_db=None, manual_snr_db=8.0, restore_prev=False,
+        )
+        high_peaks, high_stats, _ = sweep_rf_band(
+            _FakeSDR(iq), info, 144_000_000, 145_000_000,
+            step_hz=25_000, fixed_snr_db=None, manual_snr_db=25.0, restore_prev=False,
+        )
+        high_floor_peaks, high_floor_stats, _ = sweep_rf_band(
+            _FakeSDR(iq), info, 144_000_000, 145_000_000,
+            step_hz=25_000, fixed_snr_db=None,
+            manual_floor_db=-10.0, manual_snr_db=8.0, restore_prev=False,
+        )
+        self.assertEqual(len(low_peaks), 1)
+        self.assertEqual(len(high_peaks), 0)
+        self.assertEqual(len(high_floor_peaks), 0)
+        # Manual overrides change only detection gating; auto noise statistics stay live.
+        self.assertEqual(low_stats["auto_snr_db"], high_stats["auto_snr_db"])
+        self.assertEqual(high_stats["floor_db"], high_floor_stats["floor_db"])
 
     def test_adaptive_bandwidth_obw_and_adjacent_channel_avoidance(self) -> None:
         sr = 240_000

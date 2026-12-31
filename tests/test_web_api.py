@@ -75,6 +75,64 @@ class WebApiTest(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("error", err)
 
+    def test_sentinel_manual_threshold_control_and_schema(self) -> None:
+        code, res = self._post_json(
+            "/api/sentinel/control",
+            {
+                "action": "configure",
+                "threshold_mode": "manual",
+                "manual_floor_db": -82.0,
+                "manual_snr_db": 12.5,
+                "manual_strong_snr_db": 18.0,
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res["sentinel"]["threshold_mode"], "manual")
+        self.assertEqual(res["sentinel"]["manual_floor_db"], -82.0)
+        self.assertEqual(res["sentinel"]["manual_snr_db"], 12.5)
+        self.assertEqual(res["sentinel"]["manual_strong_snr_db"], 18.0)
+        analysis = res["sentinel"]["auto_analysis"]
+        self.assertEqual(analysis["floor_db"], -82.0)
+        self.assertEqual(analysis["auto_snr_db"], 12.5)
+        self.assertEqual(analysis["strong_snr_db"], 18.0)
+
+        code, res = self._post_json(
+            "/api/sentinel/control",
+            {"action": "configure", "manual_floor_db": -999, "manual_snr_db": 99, "manual_strong_snr_db": 5},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res["sentinel"]["manual_floor_db"], -120.0)
+        self.assertEqual(res["sentinel"]["manual_snr_db"], 30.0)
+        self.assertEqual(res["sentinel"]["manual_strong_snr_db"], 30.0)
+
+        code, err = self._post_json("/api/sentinel/control", {"action": "configure", "threshold_mode": "bogus"})
+        self.assertEqual(code, 400)
+        self.assertIn("error", err)
+        code, err = self._post_json("/api/sentinel/control", {"action": "configure", "manual_floor_db": "bad"})
+        self.assertEqual(code, 400)
+        self.assertIn("error", err)
+
+        _s, _ct, raw = self._get("/api/schema")
+        schema = json.loads(raw.decode("utf-8"))
+        self.assertIn("threshold_mode", schema["enums"])
+        ctrl = next(ep for ep in schema["endpoints"] if ep["path"] == "/api/sentinel/control")
+        self.assertIn("manual_floor_db", ctrl["body"])
+        self.assertIn("manual_snr_db", ctrl["body"])
+        self.assertIn("manual_strong_snr_db", ctrl["body"])
+
+        code, res = self._post_json(
+            "/api/sentinel/control",
+            {
+                "action": "configure",
+                "threshold_mode": "auto",
+                "manual_floor_db": -90.0,
+                "manual_snr_db": 9.0,
+                "manual_strong_snr_db": 14.0,
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res["sentinel"]["threshold_mode"], "auto")
+
     def test_sentinel_recognition_filter_and_model_api(self) -> None:
         from unittest.mock import patch
         from litesdr.recognition_models import RecognitionModelManager

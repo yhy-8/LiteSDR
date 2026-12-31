@@ -68,6 +68,12 @@ NOISE_FILTER_LABELS = {
 }
 VALID_NOISE_FILTER_MODES = tuple(NOISE_FILTER_LABELS.keys())
 VALID_MONITOR_MODES = ("AUTO", "WFM", "NFM", "AM", "USB", "LSB", "CW")
+VALID_THRESHOLD_MODES = ("auto", "manual")
+_MIN_MANUAL_FLOOR_DB = -120.0
+_MAX_MANUAL_FLOOR_DB = -10.0
+_MIN_MANUAL_SNR_DB = 3.0
+_MAX_MANUAL_SNR_DB = 30.0
+_MAX_MANUAL_STRONG_SNR_DB = 40.0
 
 # Sentinel DSP & trigger constants
 _BUCKET_HZ = DEFAULT_BUCKET_HZ
@@ -165,6 +171,10 @@ class SentinelAgent:
         self.noise_filter_mode: str = "balanced"
         self.monitor_audio: bool = True           # Play live demodulated audio when locked & recording
         self.monitor_mode: str = "AUTO"           # "AUTO" | "WFM" | "NFM" | "AM" | "USB" | "LSB" | "CW"
+        self.threshold_mode: str = "auto"         # "auto" | "manual"
+        self.manual_floor_db: Optional[float] = None  # None = follow live noise floor
+        self.manual_snr_db: float = 9.0
+        self.manual_strong_snr_db: float = 14.0
 
         # Baseline, burst-confirmation, expiration cooldown, and CFAR auto-threshold tracker
         self._tracker = SentinelBaselineTracker()
@@ -318,6 +328,46 @@ class SentinelAgent:
         f = int(freq_hz if freq_hz is not None else (cur_f or self.engine.tuned_freq_hz))
         return infer_default_mode(f)
 
+    def _manual_threshold_or_none(self) -> Optional[float]:
+        with self._lock:
+            if self.threshold_mode != "manual":
+                return None
+            return float(self.manual_snr_db)
+
+    def _manual_floor_or_none(self) -> Optional[float]:
+        with self._lock:
+            if self.threshold_mode != "manual" or self.manual_floor_db is None:
+                return None
+            return float(self.manual_floor_db)
+
+    def _effective_rf_stats(self, stats: dict[str, Any]) -> dict[str, Any]:
+        """Apply optional manual floor/SNR/strong thresholds while preserving auto diagnostics."""
+        out = dict(stats)
+        with self._lock:
+            mode = self.threshold_mode
+            manual_floor = self.manual_floor_db
+            manual = float(self.manual_snr_db)
+            strong = float(self.manual_strong_snr_db)
+        out["threshold_mode"] = mode
+        out["manual_floor_db"] = None if manual_floor is None else round(float(manual_floor), 1)
+        out["manual_snr_db"] = round(manual, 1)
+        out["manual_strong_snr_db"] = round(strong, 1)
+        if mode != "manual":
+            return out
+        live_floor = out.get("floor_db")
+        eff_floor: Optional[float] = None
+        if manual_floor is not None:
+            eff_floor = float(manual_floor)
+        elif live_floor is not None:
+            eff_floor = float(live_floor)
+        out["auto_snr_db"] = round(manual, 1)
+        out["strong_snr_db"] = round(strong, 1)
+        if eff_floor is not None:
+            out["floor_db"] = round(eff_floor, 1)
+            out["auto_min_peak_db"] = round(eff_floor + manual, 1)
+            out["strong_min_peak_db"] = round(eff_floor + strong, 1)
+        return out
+
     def _snapshot_config_locked(self) -> dict[str, Any]:
         return {
             "watch_mode": self.watch_mode,
@@ -325,6 +375,10 @@ class SentinelAgent:
             "noise_filter_mode": self.noise_filter_mode,
             "monitor_audio": self.monitor_audio,
             "monitor_mode": self.monitor_mode,
+            "threshold_mode": self.threshold_mode,
+            "manual_floor_db": self.manual_floor_db,
+            "manual_snr_db": self.manual_snr_db,
+            "manual_strong_snr_db": self.manual_strong_snr_db,
             "bands": [dict(b) for b in self.bands],
             "hangover_sec": self.hangover_sec,
             "max_record_sec": self.max_record_sec,
@@ -372,6 +426,39 @@ class SentinelAgent:
                     if mm != self.monitor_mode:
                         mode_changed = True
                     self.monitor_mode = mm
+            tm = str(cfg.get("threshold_mode") or "").strip().lower()
+            if tm in VALID_THRESHOLD_MODES:
+                self.threshold_mode = tm
+            if "manual_floor_db" in cfg:
+                raw_floor = cfg.get("manual_floor_db")
+                if raw_floor is None:
+                    self.manual_floor_db = None
+                else:
+                    try:
+                        fv = float(raw_floor)
+                    except (TypeError, ValueError):
+                        fv = None
+                    if fv is not None and math.isfinite(fv):
+                        self.manual_floor_db = round(
+                            max(_MIN_MANUAL_FLOOR_DB, min(_MAX_MANUAL_FLOOR_DB, fv)), 1
+                        )
+            if cfg.get("manual_snr_db") is not None:
+                try:
+                    mv = float(cfg["manual_snr_db"])
+                except (TypeError, ValueError):
+                    mv = self.manual_snr_db
+                if math.isfinite(mv):
+                    self.manual_snr_db = round(max(_MIN_MANUAL_SNR_DB, min(_MAX_MANUAL_SNR_DB, mv)), 1)
+            if cfg.get("manual_strong_snr_db") is not None:
+                try:
+                    sv = float(cfg["manual_strong_snr_db"])
+                except (TypeError, ValueError):
+                    sv = self.manual_strong_snr_db
+                if math.isfinite(sv):
+                    self.manual_strong_snr_db = round(
+                        max(_MIN_MANUAL_SNR_DB, min(_MAX_MANUAL_STRONG_SNR_DB, sv)), 1
+                    )
+            self.manual_strong_snr_db = max(self.manual_strong_snr_db, self.manual_snr_db)
 
             strat = cfg.get("strategy")
             if strat in VALID_STRATEGIES:
@@ -414,17 +501,17 @@ class SentinelAgent:
         self._recognition_rejects.clear()
 
     def _get_live_auto_stats(self, running: bool, cached_auto: dict[str, Any]) -> dict[str, Any]:
-        """Return the latest auto-analyzed thresholds, falling back to live spectrum when idle."""
+        """Return the latest effective thresholds (auto-analyzed or manual override)."""
         if cached_auto.get("auto_snr_db") is not None and running:
-            return cached_auto
+            return self._effective_rf_stats(cached_auto)
         spec = self.engine.get_latest_spectrum()
         if spec is not None and spec.size >= 64:
             margin = int(spec.size * _CHUNK_MARGIN_RATIO)
             inner = spec[margin : spec.size - margin]
             st = analyze_spectrum_thresholds(inner)
             st["source_label"] = "当前实时频谱"
-            return st
-        return cached_auto
+            return self._effective_rf_stats(st)
+        return self._effective_rf_stats(cached_auto)
 
     def _active_strategy_summary(self) -> str:
         return STRATEGY_LABELS.get(self.strategy, self.strategy)
@@ -441,6 +528,10 @@ class SentinelAgent:
                 "noise_filter_label": NOISE_FILTER_LABELS.get(self.noise_filter_mode, self.noise_filter_mode),
                 "monitor_audio": self.monitor_audio,
                 "monitor_mode": self.monitor_mode,
+                "threshold_mode": self.threshold_mode,
+                "manual_floor_db": self.manual_floor_db,
+                "manual_snr_db": self.manual_snr_db,
+                "manual_strong_snr_db": self.manual_strong_snr_db,
                 "status_text": self._status_text,
                 "current_freq_hz": self._current_freq_hz,
                 "active_detect_bw_hz": self._active_detect_bw_hz,
@@ -485,6 +576,10 @@ class SentinelAgent:
         watch_mode: Optional[str] = None,
         strategy: Optional[str] = None,
         noise_filter_mode: Optional[str] = None,
+        threshold_mode: Optional[str] = None,
+        manual_floor_db: Optional[float] = None,
+        manual_snr_db: Optional[float] = None,
+        manual_strong_snr_db: Optional[float] = None,
         monitor_audio: Optional[bool] = None,
         monitor_mode: Optional[str] = None,
         bands: Optional[list[dict[str, Any]]] = None,
@@ -506,6 +601,39 @@ class SentinelAgent:
             if noise_filter_mode == "speech" and not self.recognition_models.core_ready():
                 raise ValueError("组合语音识别需要可选依赖 sherpa-onnx 与 Silero VAD 模型，请先在面板中安装/下载")
             payload["noise_filter_mode"] = noise_filter_mode
+        if threshold_mode is not None:
+            tmode = str(threshold_mode).strip().lower()
+            if tmode not in VALID_THRESHOLD_MODES:
+                raise ValueError(f"Unsupported threshold_mode: {threshold_mode}")
+            payload["threshold_mode"] = tmode
+        if manual_floor_db is not None:
+            try:
+                fv = float(manual_floor_db)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("manual_floor_db must be a number") from exc
+            if not math.isfinite(fv):
+                raise ValueError("manual_floor_db must be finite")
+            payload["manual_floor_db"] = round(
+                max(_MIN_MANUAL_FLOOR_DB, min(_MAX_MANUAL_FLOOR_DB, fv)), 1
+            )
+        if manual_snr_db is not None:
+            try:
+                mv = float(manual_snr_db)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("manual_snr_db must be a number") from exc
+            if not math.isfinite(mv):
+                raise ValueError("manual_snr_db must be finite")
+            payload["manual_snr_db"] = round(max(_MIN_MANUAL_SNR_DB, min(_MAX_MANUAL_SNR_DB, mv)), 1)
+        if manual_strong_snr_db is not None:
+            try:
+                sv = float(manual_strong_snr_db)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("manual_strong_snr_db must be a number") from exc
+            if not math.isfinite(sv):
+                raise ValueError("manual_strong_snr_db must be finite")
+            payload["manual_strong_snr_db"] = round(
+                max(_MIN_MANUAL_SNR_DB, min(_MAX_MANUAL_STRONG_SNR_DB, sv)), 1
+            )
         if monitor_audio is not None:
             payload["monitor_audio"] = bool(monitor_audio)
         if monitor_mode is not None:
@@ -720,10 +848,11 @@ class SentinelAgent:
         """Evaluate the selected mutually-exclusive strategy against automatic CFAR thresholds."""
         if self.store.is_ignored(freq_hz) or self._tracker.in_cooldown(freq_hz, tol_hz=tol_hz):
             return False, ""
-        auto_snr = rf_stats["auto_snr_db"]
-        auto_min_pk = rf_stats["auto_min_peak_db"]
-        strong_snr = rf_stats["strong_snr_db"]
-        strong_min_pk = rf_stats["strong_min_peak_db"]
+        eff_stats = self._effective_rf_stats(rf_stats)
+        auto_snr = eff_stats["auto_snr_db"]
+        auto_min_pk = eff_stats["auto_min_peak_db"]
+        strong_snr = eff_stats["strong_snr_db"]
+        strong_min_pk = eff_stats["strong_min_peak_db"]
 
         if snr_db < auto_snr or peak_db < auto_min_pk:
             return False, ""
@@ -917,6 +1046,11 @@ class SentinelAgent:
                     pk_db, fl_db, snr_db, chunk_stats, pwr_ema = self._measure_chunk_strength(
                         chunk, sr, vfo_off, pwr_ema=pwr_ema, detect_window_hz=detect_window_hz
                     )
+                    manual_floor = self._manual_floor_or_none()
+                    if manual_floor is not None:
+                        win_prom = max(0.0, float(chunk_stats.get("window_prominence_db", 0.0)))
+                        snr_db = max(0.0, min(pk_db - manual_floor, win_prom))
+                        fl_db = manual_floor
                     self._recording_snr_db = snr_db
                     floor_samples.append(fl_db)
                     if pk_db > peak_db_max:
@@ -926,11 +1060,18 @@ class SentinelAgent:
 
                     # Smoothed-PSD adaptive thresholds anchored above empirical p99 noise headroom:
                     # prevents random noise spikes from resetting hangover countdown!
-                    noise_headroom = float(chunk_stats.get("noise_headroom_db", 3.5))
-                    dyn_confirm_snr = max(6.5, chunk_stats["auto_snr_db"], noise_headroom + 2.5)
-                    dyn_release_snr = max(5.0, noise_headroom + 1.8, dyn_confirm_snr * 0.72)
-                    dyn_confirm_pk = max(-105.0, fl_db + dyn_confirm_snr)
-                    dyn_release_pk = max(-108.0, fl_db + dyn_release_snr)
+                    manual_snr = self._manual_threshold_or_none()
+                    if manual_snr is not None:
+                        dyn_confirm_snr = manual_snr
+                        dyn_release_snr = max(1.0, manual_snr * 0.72)
+                        dyn_confirm_pk = fl_db + dyn_confirm_snr
+                        dyn_release_pk = fl_db + dyn_release_snr
+                    else:
+                        noise_headroom = float(chunk_stats.get("noise_headroom_db", 3.5))
+                        dyn_confirm_snr = max(6.5, chunk_stats["auto_snr_db"], noise_headroom + 2.5)
+                        dyn_release_snr = max(5.0, noise_headroom + 1.8, dyn_confirm_snr * 0.72)
+                        dyn_confirm_pk = max(-105.0, fl_db + dyn_confirm_snr)
+                        dyn_release_pk = max(-108.0, fl_db + dyn_release_snr)
 
                     above_confirm = (snr_db >= dyn_confirm_snr) and (pk_db >= dyn_confirm_pk)
                     above_release = (snr_db >= dyn_release_snr) and (pk_db >= dyn_release_pk)
@@ -1550,12 +1691,16 @@ class SentinelAgent:
         n = spec.size
         margin = int(n * _SPAN_MARGIN_RATIO)
         inner = spec[margin : n - margin]
-        rf_stats = self._tracker.update_auto_stats("span", "当前视宽", analyze_spectrum_thresholds(inner))
+        rf_stats = self._effective_rf_stats(
+            self._tracker.update_auto_stats("span", "当前视宽", analyze_spectrum_thresholds(inner))
+        )
+
+        min_sub_snr = 3.0 if self._manual_threshold_or_none() is not None else 4.5
 
         # Multi-frame baseline learning (6 frames over ~2.1s) for reliable sudden detection
         if self._uses_baseline and not self._tracker.is_ready("span"):
             req_passes = 6
-            sub_snr = max(4.5, rf_stats["auto_snr_db"] * 0.55)
+            sub_snr = max(min_sub_snr, rf_stats["auto_snr_db"] * 0.55)
             peaks = self._extract_span_peaks(
                 spec, center, sr, rf_stats, min_snr_db=sub_snr, min_sep_hz=sep_hz, snap_hz=snap_hz
             )
@@ -1571,7 +1716,7 @@ class SentinelAgent:
             self._stop_evt.wait(0.35)
             return
 
-        sub_snr = max(4.5, rf_stats["auto_snr_db"] * 0.65)
+        sub_snr = max(min_sub_snr, rf_stats["auto_snr_db"] * 0.65)
         all_peaks = self._extract_span_peaks(
             spec, center, sr, rf_stats, min_snr_db=sub_snr, min_sep_hz=sep_hz, snap_hz=snap_hz
         )
@@ -1658,7 +1803,9 @@ class SentinelAgent:
             n = spec.size
             margin = int(n * _CHUNK_MARGIN_RATIO)
             inner = spec[margin : n - margin]
-            rf_stats = self._tracker.update_auto_stats(f"bm_{f_hz}", bm["name"], analyze_spectrum_thresholds(inner))
+            rf_stats = self._effective_rf_stats(
+                self._tracker.update_auto_stats(f"bm_{f_hz}", bm["name"], analyze_spectrum_thresholds(inner))
+            )
             floor_db = rf_stats["floor_db"]
             bin_hz = self.engine.demod.sample_rate_hz / float(n)
             center_hz = self.engine.sdr.center_freq_hz if self.engine.sdr else f_hz
@@ -1670,9 +1817,10 @@ class SentinelAgent:
                 lo_bin, hi_bin = max(0, cb - 1), min(n, cb + 2)
             peak_db = float(np.max(spec[lo_bin:hi_bin]))
             snr = max(0.0, peak_db - floor_db)
+            min_sub_snr = 3.0 if self._manual_threshold_or_none() is not None else 4.5
 
             if learning:
-                if snr >= max(4.5, rf_stats["auto_snr_db"] * 0.55):
+                if snr >= max(min_sub_snr, rf_stats["auto_snr_db"] * 0.55):
                     self._tracker.upsert(f_hz, snr, "bookmarks", tol_hz=bm_tol)
                 continue
 
@@ -1699,7 +1847,7 @@ class SentinelAgent:
                     preferred_mode=bm.get("mode"),
                 )
             elif self._uses_baseline:
-                if snr >= max(4.5, rf_stats["auto_snr_db"] * 0.65):
+                if snr >= max(min_sub_snr, rf_stats["auto_snr_db"] * 0.65):
                     self._tracker.upsert(f_hz, snr, "bookmarks", tol_hz=bm_tol)
                 else:
                     self._tracker.decay_region([], f_hz - bm_tol, f_hz + bm_tol, tol_hz=bm_tol, max_quiet=30)
@@ -1742,10 +1890,12 @@ class SentinelAgent:
                 end_hz=b_hi,
                 step_hz=b_step,
                 snr_scale=0.60 if learning else 1.0,
+                manual_floor_db=self._manual_floor_or_none(),
+                manual_snr_db=self._manual_threshold_or_none(),
                 restore_prev=False,
                 inspect_candidates=(not learning and self.noise_filter_mode != "tag_only"),
             )
-            rf_stats = self._tracker.update_auto_stats(band_id, label, band_rf)
+            rf_stats = self._effective_rf_stats(self._tracker.update_auto_stats(band_id, label, band_rf))
 
             if learning:
                 for st in stations:

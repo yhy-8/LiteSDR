@@ -270,16 +270,43 @@ function renderSentinelBands(bands, force = false) {
   });
 }
 
+function updateThresholdModeUI(mode) {
+  const manual = mode === "manual";
+  const box = $("sentThresholdInputs");
+  const metrics = $("sentAutoMetrics");
+  if (box) box.style.display = manual ? "grid" : "none";
+  if (metrics) metrics.style.display = manual ? "none" : "";
+  const sel = $("sentThresholdMode");
+  if (sel) {
+    sel.title = manual
+      ? "当前手动底噪/门限/强门限；切回自动按频段底噪波动实时计算"
+      : "当前自动 CFAR 门限；切到手动可固定底噪、门限与强门限";
+  }
+}
+
+function clampManualStrongToSnr() {
+  const snrEl = $("sentManualSnr");
+  const strongEl = $("sentManualStrong");
+  if (!snrEl || !strongEl) return;
+  const snr = Number(snrEl.value) || 9;
+  const strong = Number(strongEl.value) || 14;
+  if (strong < snr) strongEl.value = snr.toFixed(1);
+}
+
 function renderAutoAnalysis(a) {
+  const manualMode = !!(a && a.threshold_mode === "manual");
   if (!a || a.auto_snr_db === null || a.auto_snr_db === undefined) {
     $("sentAutoSource").textContent = (a && a.source_label) || "待分析";
     $("sentAutoMetrics").textContent = "底噪 -- · 门限 +-- · 强 +-- dB";
     return;
   }
-  $("sentAutoSource").textContent = a.source_label || "自动分析";
-  const line = `底噪 ${Number(a.floor_db).toFixed(1)} · 门限 +${Number(a.auto_snr_db).toFixed(1)} · 强 +${Number(a.strong_snr_db).toFixed(1)} dB`;
+  $("sentAutoSource").textContent = manualMode ? "手动门限" : (a.source_label || "自动分析");
+  const floorTxt = (a.floor_db === null || a.floor_db === undefined) ? "--" : Number(a.floor_db).toFixed(1);
+  const line = `底噪 ${floorTxt} · 门限 +${Number(a.auto_snr_db).toFixed(1)} · 强 +${Number(a.strong_snr_db).toFixed(1)} dB`;
   $("sentAutoMetrics").textContent = line;
-  $("sentAutoMetrics").title = `${line} (波动 σ=${Number(a.sigma_db).toFixed(1)} dB · 功率下限 ${Number(a.auto_min_peak_db).toFixed(1)} dB)`;
+  const sigmaTxt = (a.sigma_db === null || a.sigma_db === undefined) ? "--" : Number(a.sigma_db).toFixed(1);
+  const pkTxt = (a.auto_min_peak_db === null || a.auto_min_peak_db === undefined) ? "--" : Number(a.auto_min_peak_db).toFixed(1);
+  $("sentAutoMetrics").title = `${line} (波动 σ=${sigmaTxt} dB · 功率下限 ${pkTxt} dB${manualMode ? " · 手动门限模式" : ""})`;
 }
 
 function updateStrategyUI(strat) {
@@ -556,6 +583,22 @@ export function renderSentinelState(s, forceFormSync = false) {
     if ($("sentNoiseFilter") && !keepPendingSpeech) $("sentNoiseFilter").value = nfm;
     updateNoiseFilterUI(keepPendingSpeech ? "speech" : nfm);
     $("sentMode").value = s.watch_mode || "patrol";
+    const tm = s.threshold_mode === "manual" ? "manual" : "auto";
+    if ($("sentThresholdMode")) $("sentThresholdMode").value = tm;
+    updateThresholdModeUI(tm);
+    if ($("sentManualFloor") && document.activeElement !== $("sentManualFloor")) {
+      const fl = (s.manual_floor_db !== null && s.manual_floor_db !== undefined)
+        ? s.manual_floor_db
+        : (s.auto_analysis && s.auto_analysis.floor_db);
+      if (fl !== null && fl !== undefined) $("sentManualFloor").value = Number(fl).toFixed(1);
+    }
+    if ($("sentManualSnr") && document.activeElement !== $("sentManualSnr")) {
+      $("sentManualSnr").value = Number(s.manual_snr_db ?? 9).toFixed(1);
+    }
+    if ($("sentManualStrong") && document.activeElement !== $("sentManualStrong")) {
+      $("sentManualStrong").value = Number(s.manual_strong_snr_db ?? 14).toFixed(1);
+    }
+    clampManualStrongToSnr();
     if (document.activeElement !== $("sentHangover")) $("sentHangover").value = String(s.hangover_sec ?? 2.5);
     if (document.activeElement !== $("sentMaxRec")) $("sentMaxRec").value = String(s.max_record_sec ?? 60);
     if (document.activeElement !== $("sentCooldown")) $("sentCooldown").value = String(s.cooldown_sec ?? 45);
@@ -573,6 +616,10 @@ function collectSentinelConfig() {
   });
   const activeModeBtn = $("sentModePills").querySelector("button.active");
   const cdVal = Number($("sentCooldown").value);
+  const floorTxt = $("sentManualFloor") ? $("sentManualFloor").value.trim() : "";
+  const floorVal = floorTxt === "" ? NaN : Number(floorTxt);
+  const snrVal = Number($("sentManualSnr") && $("sentManualSnr").value) || 9;
+  const strongVal = Math.max(snrVal, Number($("sentManualStrong") && $("sentManualStrong").value) || 14);
   const selectedNf = ($("sentNoiseFilter") && $("sentNoiseFilter").value) || "balanced";
   const effectiveNf = (selectedNf === "speech" && !isSpeechCoreReady())
     ? ((state.sentinel && state.sentinel.noise_filter_mode && state.sentinel.noise_filter_mode !== "speech")
@@ -583,6 +630,10 @@ function collectSentinelConfig() {
     watch_mode: $("sentMode").value,
     strategy: $("sentStrategy").value,
     noise_filter_mode: effectiveNf,
+    threshold_mode: ($("sentThresholdMode") && $("sentThresholdMode").value) || "auto",
+    manual_floor_db: Number.isFinite(floorVal) ? floorVal : (state.sentinel?.manual_floor_db ?? -90),
+    manual_snr_db: snrVal,
+    manual_strong_snr_db: strongVal,
     monitor_audio: $("btnSentAudioToggle").classList.contains("active"),
     monitor_mode: activeModeBtn ? activeModeBtn.dataset.smode : "AUTO",
     hangover_sec: Number($("sentHangover").value) || 2.5,
@@ -832,6 +883,27 @@ function initSentinelConfigControls() {
     };
   }
   $("sentMode").onchange = schedulePushSentinelConfig;
+  if ($("sentThresholdMode")) {
+    $("sentThresholdMode").onchange = (e) => {
+      const mode = e.target.value;
+      updateThresholdModeUI(mode);
+      if (mode === "manual" && state.sentinel && state.sentinel.manual_floor_db == null) {
+        const a = state.sentinel.auto_analysis || {};
+        if ($("sentManualFloor") && a.floor_db != null) $("sentManualFloor").value = Number(a.floor_db).toFixed(1);
+        if ($("sentManualSnr") && a.auto_snr_db != null) $("sentManualSnr").value = Number(a.auto_snr_db).toFixed(1);
+        if ($("sentManualStrong")) {
+          const base = a.auto_snr_db != null ? Number(a.auto_snr_db) : (Number($("sentManualSnr")?.value) || 9);
+          const strong = a.strong_snr_db != null ? Math.max(base, Number(a.strong_snr_db)) : Math.max(base, 14);
+          $("sentManualStrong").value = strong.toFixed(1);
+        }
+      }
+      clampManualStrongToSnr();
+      schedulePushSentinelConfig();
+    };
+  }
+  attachSteppableNumInput($("sentManualFloor"), { min: -120, max: -10, step: 1, fineStep: 0.5, decimals: 1, onCommit: schedulePushSentinelConfig });
+  attachSteppableNumInput($("sentManualSnr"), { min: 3, max: 30, step: 0.5, fineStep: 0.1, decimals: 1, onCommit: () => { clampManualStrongToSnr(); schedulePushSentinelConfig(); } });
+  attachSteppableNumInput($("sentManualStrong"), { min: 3, max: 40, step: 0.5, fineStep: 0.1, decimals: 1, onCommit: () => { clampManualStrongToSnr(); schedulePushSentinelConfig(); } });
   attachSteppableNumInput($("sentHangover"), { min: 0.5, max: 30, step: 0.5, fineStep: 0.1, decimals: 1, onCommit: schedulePushSentinelConfig });
   attachSteppableNumInput($("sentMaxRec"), { min: 5, max: 600, step: 5, fineStep: 1, onCommit: schedulePushSentinelConfig });
   attachSteppableNumInput($("sentCooldown"), { min: 0, max: 600, step: 5, fineStep: 1, onCommit: schedulePushSentinelConfig });
