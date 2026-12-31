@@ -20,7 +20,6 @@ import { handleAiActionError } from "./topbar.js";
 
 let sentMiniCanvas, smCtx;
 let sentMiniDbMin = null, sentMiniDbMax = null;
-let lastNoiseSig = "";
 let lastBandsSig = "";
 let sentFormInitialized = false;
 let sentCfgTimer = null;
@@ -28,6 +27,10 @@ let activeSentSubTab = "archive";
 const sentArchiveCards = new Map();
 let recModelsState = null;
 let recPollTimer = null;
+const SENT_EVENTS_PAGE_SIZE = 10;
+const SENT_NOISE_PAGE_SIZE = 10;
+let sentEventsOffset = 0;
+let sentNoiseOffset = 0;
 
 export function resizeSentMini() {
   if (!sentMiniCanvas) return;
@@ -137,11 +140,38 @@ export function applySentinelStreamStatus(f) {
 
 function switchSentSubTab(which) {
   activeSentSubTab = which === "noise" ? "noise" : "archive";
-  $("sentSubArchive").classList.toggle("active", activeSentSubTab === "archive");
-  $("sentSubNoise").classList.toggle("active", activeSentSubTab === "noise");
-  $("sentArchiveView").style.display = activeSentSubTab === "archive" ? "flex" : "none";
-  $("sentNoiseView").style.display = activeSentSubTab === "noise" ? "flex" : "none";
-  $("btnClearEvents").textContent = activeSentSubTab === "noise" ? "清空噪音名单" : "清空归档";
+  const showArchive = activeSentSubTab === "archive";
+  $("sentSubArchive").classList.toggle("active", showArchive);
+  $("sentSubNoise").classList.toggle("active", !showArchive);
+  $("sentArchiveView").style.display = showArchive ? "flex" : "none";
+  $("sentNoiseView").style.display = showArchive ? "none" : "flex";
+  $("sentArchivePager").style.display = "none";
+  $("sentNoisePager").style.display = "none";
+  $("btnClearEvents").textContent = showArchive ? "清空归档" : "清空噪音名单";
+}
+
+function updatePager(el, info, onOffset) {
+  if (!el) return;
+  const total = Number(info.total || 0);
+  if (total <= 0) {
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }
+  const limit = Math.max(1, Number(info.limit || 1));
+  const offset = Math.max(0, Number(info.offset || 0));
+  const pages = Math.max(1, Math.ceil(total / limit));
+  const page = Math.min(pages, Math.floor(offset / limit) + 1);
+  el.style.display = "flex";
+  el.innerHTML = `
+    <button data-pg="prev" ${offset <= 0 ? "disabled" : ""}>‹ 上一页</button>
+    <span>第 ${page} / ${pages} 页 · 共 ${total} 条</span>
+    <button data-pg="next" ${!info.has_more ? "disabled" : ""}>下一页 ›</button>
+  `;
+  const prev = el.querySelector("[data-pg='prev']");
+  const next = el.querySelector("[data-pg='next']");
+  if (prev) prev.onclick = () => onOffset(Math.max(0, offset - limit));
+  if (next) next.onclick = () => onOffset(offset + limit);
 }
 
 function buildSparklineSvg(arr) {
@@ -151,13 +181,9 @@ function buildSparklineSvg(arr) {
   return `<svg class="sparkline" viewBox="0 0 300 34" preserveAspectRatio="none"><polyline fill="none" stroke="#38bdf8" stroke-width="1.3" points="${pts}"/></svg>`;
 }
 
-function renderNoiseList(ignores, force = false) {
+function renderNoiseList(ignores, total = 0) {
   const list = ignores || [];
-  $("sentNoiseCount").textContent = String(list.length);
-  const sig = JSON.stringify(list);
-  if (!force && sig === lastNoiseSig) return;
-  if (!force && $("noiseList").contains(document.activeElement)) return;
-  lastNoiseSig = sig;
+  $("sentNoiseCount").textContent = String(total || list.length);
   const box = $("noiseList"); box.innerHTML = "";
   if (!list.length) {
     box.innerHTML = `<div style="color:var(--muted);font-size:12px;padding:16px;text-align:center;">暂无已标定噪音频点。可在录制时点「标为噪音并跳过」、归档卡片上点「标为噪音」，或在上方手动添加。</div>`;
@@ -185,6 +211,7 @@ function renderNoiseList(ignores, force = false) {
           enabled: row.querySelector("[data-en]").checked,
         });
         renderSentinelState(r.sentinel, true);
+        await loadSentinelIgnores();
         toast("噪音标定已更新");
       } catch (err) { toast(err.message); }
     };
@@ -195,6 +222,7 @@ function renderNoiseList(ignores, force = false) {
       try {
         const r = await api("/api/sentinel/events", { action: "unignore", id: x.id });
         renderSentinelState(r.sentinel, true);
+        await loadSentinelIgnores();
         toast("已移出噪音名单");
       } catch (err) { toast(err.message); }
     };
@@ -534,7 +562,7 @@ export function renderSentinelState(s, forceFormSync = false) {
   }
 
   if (s.bands) renderSentinelBands(s.bands, forceFormSync);
-  if (s.ignores) renderNoiseList(s.ignores, forceFormSync);
+  if (s.ignore_count !== undefined) $("sentNoiseCount").textContent = String(s.ignore_count);
   updateSentinelFoldSummaries();
 }
 
@@ -697,11 +725,23 @@ function createSentinelEventCard(ev) {
 
 export async function loadSentinelEvents() {
   try {
-    const res = await api("/api/sentinel/events?limit=80");
+    const res = await api(`/api/sentinel/events?limit=${SENT_EVENTS_PAGE_SIZE}&offset=${sentEventsOffset}`);
     if (res.sentinel) renderSentinelState(res.sentinel, false);
     const list = $("sentArchiveView");
     const events = res.events || [];
-    $("sentEvCount").textContent = String(events.length);
+    const total = Number(res.total ?? events.length);
+    if (total > 0 && sentEventsOffset >= total) {
+      sentEventsOffset = Math.max(0, Math.floor((total - 1) / SENT_EVENTS_PAGE_SIZE) * SENT_EVENTS_PAGE_SIZE);
+      return loadSentinelEvents();
+    }
+    if (total <= 0) sentEventsOffset = 0;
+    $("sentEvCount").textContent = String(total);
+    if (activeSentSubTab === "archive") {
+      updatePager($("sentArchivePager"), { ...res, total }, (off) => {
+        sentEventsOffset = off;
+        loadSentinelEvents();
+      });
+    }
     if (!events.length) {
       sentArchiveCards.clear();
       list.innerHTML = `<div data-empty="1" style="color:var(--muted);font-size:12px;padding:24px;text-align:center;">暂无循环监听捕获归档。启动循环监听后，命中策略的信号将自动录制并保存在此。</div>`;
@@ -731,6 +771,35 @@ export async function loadSentinelEvents() {
     });
     if (addedWithAudio) syncAudioRouting();
   } catch (e) { toast(e.message); }
+}
+
+export async function loadSentinelIgnores() {
+  try {
+    const res = await api(`/api/sentinel/ignores?limit=${SENT_NOISE_PAGE_SIZE}&offset=${sentNoiseOffset}`);
+    const ignores = res.ignores || [];
+    const total = Number(res.total ?? ignores.length);
+    if (total > 0 && sentNoiseOffset >= total) {
+      sentNoiseOffset = Math.max(0, Math.floor((total - 1) / SENT_NOISE_PAGE_SIZE) * SENT_NOISE_PAGE_SIZE);
+      return loadSentinelIgnores();
+    }
+    if (total <= 0) sentNoiseOffset = 0;
+    renderNoiseList(ignores, total);
+    $("sentNoiseCount").textContent = String(total);
+    if (activeSentSubTab === "noise") {
+      updatePager($("sentNoisePager"), { ...res, total }, (off) => {
+        sentNoiseOffset = off;
+        loadSentinelIgnores();
+      });
+    }
+  } catch (e) { toast(e.message); }
+}
+
+export function refreshSentinelView(auto = false) {
+  if (activeSentSubTab === "noise") {
+    if (auto) return;
+    return loadSentinelIgnores();
+  }
+  return loadSentinelEvents();
 }
 
 export function syncSentinelLiveBadges() {
@@ -811,8 +880,8 @@ function initSentinelMonitorControls() {
 }
 
 function initSentinelActions() {
-  $("sentSubArchive").onclick = () => switchSentSubTab("archive");
-  $("sentSubNoise").onclick = () => switchSentSubTab("noise");
+  $("sentSubArchive").onclick = () => { switchSentSubTab("archive"); loadSentinelEvents(); };
+  $("sentSubNoise").onclick = () => { switchSentSubTab("noise"); loadSentinelIgnores(); };
   attachSteppableNumInput($("newNoiseTol"), { min: 1, max: 500, step: 5, fineStep: 1 });
 
   $("btnAddNoise").onclick = async () => {
@@ -825,6 +894,7 @@ function initSentinelActions() {
       });
       renderSentinelState(r.sentinel, true);
       $("newNoiseFreq").value = ""; $("newNoiseReason").value = "";
+      await loadSentinelIgnores();
       toast("已添加至噪音屏蔽名单");
     } catch (e) { toast(e.message); }
   };
@@ -832,17 +902,23 @@ function initSentinelActions() {
     try { renderSentinelState((await api("/api/sentinel/control", { action: "reset_baseline" })).sentinel, false); toast("环境基线已重置，下轮巡检将重新多轮学习"); }
     catch (e) { toast(e.message); }
   };
-  $("btnRefreshEvents").onclick = loadSentinelEvents;
+  $("btnRefreshEvents").onclick = () => {
+    if (activeSentSubTab === "noise") loadSentinelIgnores();
+    else loadSentinelEvents();
+  };
   $("btnClearEvents").onclick = async () => {
     try {
       if (activeSentSubTab === "noise") {
         if (!confirm("清空所有已标定的噪音屏蔽名单？")) return;
         const res = await api("/api/sentinel/events", { action: "clear_ignores" });
         if (res.sentinel) renderSentinelState(res.sentinel, true);
+        sentNoiseOffset = 0;
+        await loadSentinelIgnores();
         toast("已清空噪音名单");
       } else {
         if (!confirm("清空所有循环监听归档？")) return;
         await api("/api/sentinel/events", { action: "clear" });
+        sentEventsOffset = 0;
         loadSentinelEvents();
       }
     } catch (e) { toast(e.message); }

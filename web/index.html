@@ -413,6 +413,7 @@
 
         <!-- View A: Raw IQ Captures -->
         <div id="sentArchiveView" style="display:flex;flex-direction:column;gap:8px;flex:1;overflow-y:auto;"></div>
+        <div id="sentArchivePager" class="pager" style="display:none;"></div>
 
         <!-- View B: Editable Calibrated Noise List -->
         <div id="sentNoiseView" style="display:none;flex-direction:column;gap:8px;flex:1;overflow-y:auto;">
@@ -432,6 +433,7 @@
           </div>
           <div id="noiseList" style="display:flex;flex-direction:column;gap:6px;"></div>
         </div>
+        <div id="sentNoisePager" class="pager" style="display:none;"></div>
       </div>
     </div>
   </div>
@@ -449,6 +451,7 @@
           </div>
         </div>
         <div id="sessionList" style="display:flex;flex-direction:column;gap:7px;flex:1;overflow-y:auto;"></div>
+        <div id="sessionPager" class="pager" style="display:none;"></div>
       </div>
 
       <!-- Right: Per-Frequency-Group Zoomable & Box-Selectable Replay Waterfall + Offline Demod -->

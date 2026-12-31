@@ -15,7 +15,7 @@ import {
 } from "./live_canvas.js";
 import { hasActiveReplay, initReplay, loadSessionsList, renderReplayWaterfall } from "./replay.js";
 import {
-  applySentinelStreamStatus, drawSentinelMiniSpectrum, initSentinel, loadSentinelEvents,
+  applySentinelStreamStatus, drawSentinelMiniSpectrum, initSentinel, refreshSentinelView,
   renderSentinelState, resizeSentMini, syncSentinelLiveBadges,
 } from "./sentinel.js";
 import { decodeSpecU8 } from "./spectrum.js";
@@ -34,9 +34,9 @@ function switchPage(pageName) {
   if (pageName === "live") {
     requestAnimationFrame(() => resizeCanvases());
   } else if (pageName === "sentinel") {
-    loadSentinelEvents();
+    refreshSentinelView();
     requestAnimationFrame(() => resizeSentMini());
-    sentinelPollTimer = setInterval(() => { if (isSentinelActive()) loadSentinelEvents(); }, 4000);
+    sentinelPollTimer = setInterval(() => { if (isSentinelActive()) refreshSentinelView(true); }, 4000);
   } else if (pageName === "replay") {
     loadSessionsList();
     requestAnimationFrame(() => { if (hasActiveReplay()) renderReplayWaterfall(); });

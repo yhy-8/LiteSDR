@@ -23,6 +23,8 @@ import { handleAiActionError } from "./topbar.js";
 const REP_AXIS_H = 18;
 const REP_LEFT_PAD = 44;
 const REP_MAX_ZOOM = 256.0;
+const REPLAY_PAGE_SIZE = 10;
+let replayOffset = 0;
 
 let activeReplaySession = null;
 let replayGroups = [];
@@ -611,9 +613,47 @@ async function openReplaySession(sid) {
   } catch (e) { toast(e.message); }
 }
 
+function updateReplayPager(info) {
+  const el = $("sessionPager");
+  if (!el) return;
+  const total = Number(info.total || 0);
+  if (total <= 0) {
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }
+  const limit = Math.max(1, Number(info.limit || REPLAY_PAGE_SIZE));
+  const offset = Math.max(0, Number(info.offset || 0));
+  const pages = Math.max(1, Math.ceil(total / limit));
+  const page = Math.min(pages, Math.floor(offset / limit) + 1);
+  el.style.display = "flex";
+  el.innerHTML = `
+    <button data-pg="prev" ${offset <= 0 ? "disabled" : ""}>‹ 上一页</button>
+    <span>第 ${page} / ${pages} 页 · 共 ${total} 条</span>
+    <button data-pg="next" ${!info.has_more ? "disabled" : ""}>下一页 ›</button>
+  `;
+  const prev = el.querySelector("[data-pg='prev']");
+  const next = el.querySelector("[data-pg='next']");
+  if (prev) prev.onclick = () => {
+    replayOffset = Math.max(0, offset - limit);
+    loadSessionsList();
+  };
+  if (next) next.onclick = () => {
+    replayOffset = offset + limit;
+    loadSessionsList();
+  };
+}
+
 export async function loadSessionsList() {
   try {
-    const res = await api("/api/recordings?limit=80");
+    const res = await api(`/api/recordings?limit=${REPLAY_PAGE_SIZE}&offset=${replayOffset}`);
+    const total = Number(res.total ?? (res.sessions || []).length);
+    if (total > 0 && replayOffset >= total) {
+      replayOffset = Math.max(0, Math.floor((total - 1) / REPLAY_PAGE_SIZE) * REPLAY_PAGE_SIZE);
+      return loadSessionsList();
+    }
+    if (total <= 0) replayOffset = 0;
+    updateReplayPager({ ...res, total });
     const list = $("sessionList"); list.innerHTML = "";
     if (!res.sessions || !res.sessions.length) { list.innerHTML = `<div style="color:var(--muted);font-size:12px;padding:18px;text-align:center;">暂无录制记录。</div>`; return; }
     res.sessions.forEach((s) => {
@@ -910,6 +950,7 @@ function initReplaySessionControls() {
       await api("/api/recordings/delete", { action: "clear" });
       clearReplayTiles();
       activeReplaySession = null; $("replayDetail").style.display = "none"; $("replayEmpty").style.display = "block";
+      replayOffset = 0;
       loadSessionsList();
     } catch (e) { toast(e.message); }
   };

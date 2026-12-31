@@ -198,6 +198,21 @@ class SignalInspectorTest(unittest.TestCase):
                 res = inspect_signal_physics(iq, sr, 104_450_000, mode=user_mode, is_live=True)
                 self.assertEqual(res["verdict"], "carrier")
 
+    def test_low_rate_noisy_dead_carrier_not_am_voice_or_cw(self) -> None:
+        """Airband captures run at ~18.5 kS/s where filter rolloff/short Welch windows used
+        to make pure carriers look like noisy AM voice or CW. Must classify as dead carrier."""
+        sr = 18_461
+        n = int(sr * 3.0)
+        t = np.arange(n, dtype=np.float64) / sr
+        for seed in (701, 702, 703):
+            rng = np.random.default_rng(seed)
+            iq = (
+                0.02 * np.exp(1j * 2.0 * np.pi * 1_400.0 * t)
+                + (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * 0.022
+            ).astype(np.complex64)
+            res = inspect_signal_physics(iq, sr, 125_000_000, mode="AM", sample_duration_sec=3.0)
+            self.assertEqual(res["verdict"], "carrier", msg=f"seed={seed} {res['sub_label']}")
+
     def test_usb_1khz_periodic_emi_rejected_across_all_modes(self) -> None:
         iq = _synth_usb_1khz_sof_emi(240_000, 1.0)
         for user_mode in MODES:
@@ -205,6 +220,26 @@ class SignalInspectorTest(unittest.TestCase):
                 res = inspect_signal_physics(iq, 240_000, 108_000_000, mode=user_mode)
                 self.assertEqual(res["verdict"], "interference")
                 self.assertTrue(res["metrics"]["periodic_emi"] or res["metrics"]["fine_comb_order"] >= 4)
+
+    def test_low_pitch_voiced_am_voice_not_misclassified_as_clock_emi(self) -> None:
+        """Voiced AM speech with a low ~73 Hz glottal pitch puts periodic harmonics in its
+        envelope; it must not be vetoed as mechanical clock/USB pulse EMI before VAD."""
+        sr = 18_461
+        dur = 1.1
+        n = int(sr * dur)
+        t = np.arange(n, dtype=np.float64) / sr
+        ph = 73.0 * t
+        ph = ph - np.floor(ph)
+        pulse = np.where(ph < 0.22, np.sin(np.pi * ph / 0.22) ** 2, 0.0)
+        pulse = (pulse - pulse.mean()) / (pulse.std() + 1e-9)
+        syl = 0.8 + 0.2 * np.sin(2.0 * np.pi * 2.1 * t)
+        env = 1.0 + 0.32 * syl * pulse
+        sig = 0.35 * env * np.exp(1j * 2.0 * np.pi * 120.0 * t)
+        iq = _add_awgn(sig.astype(np.complex64), 0.003, seed=778).astype(np.complex64)
+        res = inspect_signal_physics(iq, sr, 133_350_000, mode="AM", sample_duration_sec=dur)
+        self.assertFalse(res["metrics"]["periodic_emi"])
+        self.assertEqual(res["verdict"], "valid")
+        self.assertIn("AM 语音", res["sub_label"])
 
     def test_wideband_smps_comb_stage1_obvious_interference(self) -> None:
         sr = 2_400_000

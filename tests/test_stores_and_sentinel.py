@@ -6,6 +6,7 @@ from contextlib import closing
 import os
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -151,6 +152,93 @@ class StoresAndSentinelTest(unittest.TestCase):
             store.delete_session(sess["id"])
             self.assertEqual(store.list_sessions(), [])
 
+    def test_store_pagination_events_ignores_and_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            es = EventStore(os.path.join(tmp, "sentinel_data"))
+            for i in range(5):
+                iq_name = f"iq_20261206_12000{i}_438500k.sigmf-data"
+                meta_name = f"iq_20261206_12000{i}_438500k.sigmf-meta"
+                with open(os.path.join(es.raw_dir, iq_name), "wb") as f:
+                    f.write(b"\x00" * 8)
+                with open(os.path.join(es.raw_dir, meta_name), "w", encoding="utf-8") as f:
+                    f.write("{}")
+                es.add_capture(
+                    created_at=f"2026-12-06 12:00:0{i}",
+                    ended_at=f"2026-12-06 12:00:1{i}",
+                    freq_hz=438_500_000 + i * 1000,
+                    sample_rate_hz=48_000,
+                    duration_sec=1.0,
+                    peak_db=-40.0,
+                    noise_floor_db=-90.0,
+                    snr_db=50.0,
+                    occupied_bw_hz=10_000,
+                    end_reason="signal_ended",
+                    iq_file=iq_name,
+                    meta_file=meta_name,
+                    file_size_bytes=8,
+                    telemetry={},
+                )
+            p0 = es.list_events_page(limit=2, offset=0)
+            self.assertEqual((p0["total"], p0["limit"], p0["offset"]), (5, 2, 0))
+            self.assertEqual(len(p0["events"]), 2)
+            self.assertTrue(p0["has_more"])
+            p1 = es.list_events_page(limit=2, offset=2)
+            p2 = es.list_events_page(limit=2, offset=4)
+            self.assertFalse(p2["has_more"])
+            self.assertEqual(len(p2["events"]), 1)
+            ids = [e["id"] for p in (p0, p1, p2) for e in p["events"]]
+            self.assertEqual(ids, [e["id"] for e in es.list_events()])
+            self.assertEqual(len(set(ids)), 5)
+
+            for idx in range(5):
+                es.add_ignore(100_000_000 * (idx + 1), tolerance_hz=1_000, reason=f"ign{idx}")
+            self.assertEqual(es.count_ignores(), 5)
+            ip = es.list_ignores_page(limit=2, offset=2)
+            self.assertEqual((ip["total"], ip["limit"], ip["offset"]), (5, 2, 2))
+            self.assertTrue(ip["has_more"])
+            self.assertEqual([x["freq_hz"] for x in ip["ignores"]], [300_000_000, 400_000_000])
+            ip_last = es.list_ignores_page(limit=2, offset=4)
+            self.assertFalse(ip_last["has_more"])
+            self.assertEqual([x["freq_hz"] for x in ip_last["ignores"]], [500_000_000])
+            full = [x["freq_hz"] for x in es.list_ignores()]
+            paged = [x["freq_hz"] for p in (es.list_ignores_page(limit=2, offset=0), ip, ip_last) for x in p["ignores"]]
+            self.assertEqual(paged, full)
+
+            rs = RecordingStore(os.path.join(tmp, "recordings"))
+            for i in range(5):
+                wav_name = f"rec_20261206_12000{i}.wav"
+                raw_name = f"rec_20261206_12000{i}.sdrraw"
+                with open(os.path.join(rs.recordings_dir, wav_name), "wb") as f:
+                    f.write(b"RIFF0000WAVE")
+                with open(os.path.join(rs.recordings_dir, raw_name), "wb") as f:
+                    f.write(b"LSDRRAW1" + b"\x00" * 16)
+                rs.add_session(
+                    {
+                        "created_at": f"2026-12-06 12:00:0{i}",
+                        "ended_at": f"2026-12-06 12:00:1{i}",
+                        "trigger_type": "continuous",
+                        "iq_mode": "full_span",
+                        "iq_format": "cu8",
+                        "duration_sec": 1.0,
+                        "wav_file": wav_name,
+                        "raw_file": raw_name,
+                        "segments": [{"tuned_hz": 100_000_000, "center_hz": 100_000_000, "sample_rate_hz": 2_400_000, "mode": "WFM"}],
+                    },
+                    wav_bytes=12,
+                    raw_bytes=24,
+                )
+            sp = rs.list_sessions_page(limit=2, offset=2)
+            self.assertEqual((sp["total"], sp["limit"], sp["offset"]), (5, 2, 2))
+            self.assertTrue(sp["has_more"])
+            self.assertEqual([s["display_no"] for s in sp["sessions"]], [3, 2])
+            sp_last = rs.list_sessions_page(limit=2, offset=4)
+            self.assertFalse(sp_last["has_more"])
+            self.assertEqual([s["display_no"] for s in sp_last["sessions"]], [1])
+            self.assertEqual([s["id"] for s in rs.list_sessions()], [
+                "rec_20261206_120004", "rec_20261206_120003", "rec_20261206_120002",
+                "rec_20261206_120001", "rec_20261206_120000",
+            ])
+
     def test_baseline_tracker_learning_surge_decay_and_cooldown(self) -> None:
         tr = SentinelBaselineTracker()
         self.assertFalse(tr.is_ready("span"))
@@ -218,6 +306,75 @@ class StoresAndSentinelTest(unittest.TestCase):
             bands = normalize_patrol_bands([{"start_hz": 144_000_000, "end_hz": 148_000_000, "label": "2m"}])
             self.assertEqual(len(bands), 1)
             self.assertEqual(bands[0]["label"], "2m")
+
+    def test_measure_chunk_strength_rejects_dc_and_broadband_hump_accepts_am_voice(self) -> None:
+        sr = 2_400_000
+        n = 32768
+        rng = np.random.default_rng(123)
+        t = np.arange(n, dtype=np.float64) / sr
+        offset = 100_000.0
+        win = (-5_000.0, 5_000.0)
+
+        # Large hardware DC offset at 0 Hz must not inflate the target window at +offset.
+        iq_dc = ((rng.standard_normal(n) + 1j * rng.standard_normal(n)) * 0.04 + (0.03 - 0.02j)).astype(
+            np.complex64
+        )
+        _, _, snr_dc, st_dc, _ = SentinelAgent._measure_chunk_strength(iq_dc, sr, offset, None, win)
+        self.assertLess(snr_dc, 5.0)
+        self.assertGreater(st_dc["local_floor_db"], -120.0)
+
+        # Flat broadband hump spanning +/-25 kHz around target has high local SNR but no peak prominence.
+        w = (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * 0.04
+        W = np.fft.fft(w)
+        freqs = np.fft.fftfreq(n, d=1.0 / sr)
+        W[np.abs(freqs - offset) < 25_000.0] *= 4.0
+        hump = np.fft.ifft(W).astype(np.complex64)
+        _, _, snr_hump, st_hump, _ = SentinelAgent._measure_chunk_strength(hump, sr, offset, None, win)
+        self.assertLess(snr_hump, 4.5)
+        self.assertLess(st_hump["window_prominence_db"], 5.0)
+
+        # Real AM voice carrier at target offset must confirm clearly.
+        mod = 0.5 * np.sin(2.0 * np.pi * 700.0 * t) + 0.25 * np.sin(2.0 * np.pi * 1_900.0 * t)
+        sig = 0.012 * (1.0 + mod) * np.exp(2j * np.pi * offset * t)
+        iq_am = (
+            sig
+            + (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * 0.04
+            + (0.02 - 0.02j)
+        ).astype(np.complex64)
+        ema = None
+        snrs = []
+        for _ in range(4):
+            _, _, s_h, _, ema = SentinelAgent._measure_chunk_strength(iq_am, sr, offset, ema, win)
+            snrs.append(s_h)
+        self.assertGreater(min(snrs), 7.5)
+
+    def test_tune_with_dc_offset_keeps_target_off_hardware_center(self) -> None:
+        class _TuneEngine:
+            def __init__(self) -> None:
+                self.info = SimpleNamespace(freq_min_hz=50_000_000, freq_max_hz=1_766_000_000)
+                self.demod = SimpleNamespace(sample_rate_hz=2_400_000)
+                self.sdr = SimpleNamespace(center_freq_hz=100_000_000)
+                self.last_vfo = (0, 0.0)
+
+            def tune_internal(self, freq_hz, recenter=False):
+                self.sdr.center_freq_hz = int(freq_hz)
+
+            def set_vfo_display_internal(self, freq_hz, vfo_offset_hz):
+                self.last_vfo = (int(freq_hz), float(vfo_offset_hz))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = _TuneEngine()
+            agent = SentinelAgent(eng, None, tmp, settings=None)  # type: ignore[arg-type]
+            off = agent._tune_with_dc_offset(125_000_000, (-5_000.0, 5_000.0))
+            self.assertGreaterEqual(abs(off), 100_000.0)
+            self.assertEqual(eng.sdr.center_freq_hz, int(round(125_000_000 - off)))
+            self.assertEqual(eng.last_vfo[0], 125_000_000)
+            self.assertAlmostEqual(eng.last_vfo[1], off)
+
+            # Near the lower tuning bound, flip to the valid positive side instead of clamping onto target.
+            off_low = agent._tune_with_dc_offset(50_010_000, (-5_000.0, 5_000.0))
+            self.assertLess(off_low, 0.0)
+            self.assertEqual(eng.sdr.center_freq_hz, 50_110_000)
 
 
 if __name__ == "__main__":

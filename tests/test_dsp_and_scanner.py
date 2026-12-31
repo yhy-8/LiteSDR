@@ -10,9 +10,12 @@ from litesdr.band_scanner import (
     analyze_spectrum_thresholds,
     estimate_adaptive_bandwidth,
     extract_spectrum_peaks,
+    measure_peak_local_metrics,
 )
+from litesdr.bandplan import lookup_bandplan
 from litesdr.bookmarks import format_frequency, parse_frequency
 from litesdr.dsp import MODES, Demodulator, SpectrumAnalyzer, compute_avg_psd_power
+from litesdr.signal_inspector import _check_bandplan_prior
 
 
 class DspAndScannerTest(unittest.TestCase):
@@ -109,6 +112,32 @@ class DspAndScannerTest(unittest.TestCase):
         est = estimate_adaptive_bandwidth(psd_db, sr, 0.0, "AM", freq_hz=7_250_000)
         self.assertTrue(est["signal_detected"])
         self.assertLessEqual(est["bandwidth_hz"], 9_000)
+
+    def test_peak_local_metrics_reject_flat_hump_and_keep_narrow_carrier(self) -> None:
+        n = 2048
+        bin_hz = 1_171.875
+        rng = np.random.default_rng(3)
+        db = np.full(n, -60.0, dtype=np.float32) + rng.normal(0.0, 0.2, n).astype(np.float32)
+        # Broad flat noise shelf around bin 500 (cannot masquerade as a narrow carrier)
+        db[460:540] += 10.0
+        prom_hump, _width_hump = measure_peak_local_metrics(
+            db, 500, bin_hz=bin_hz, margin=286, half_window_hz=5_000.0
+        )
+        self.assertLess(prom_hump, 5.0)
+
+        # Narrow carrier near bin 700 stands well above its local ring
+        db2 = np.full(n, -60.0, dtype=np.float32) + rng.normal(0.0, 0.2, n).astype(np.float32)
+        db2[700] = -35.0
+        prom_carrier, width_carrier = measure_peak_local_metrics(
+            db2, 700, bin_hz=bin_hz, margin=286, half_window_hz=5_000.0
+        )
+        self.assertGreater(prom_carrier, 18.0)
+        self.assertLess(width_carrier, 5_000.0)
+
+        # Bandplan sanity must flag wideband signal in a narrow airband channel even when bw_scale="wide"
+        bp = lookup_bandplan(125_000_000)
+        self.assertFalse(_check_bandplan_prior(125_000_000, 60_000.0, "wide", bp)["bw_sane"])
+        self.assertTrue(_check_bandplan_prior(125_000_000, 8_000.0, "narrow", bp)["bw_sane"])
 
 
 if __name__ == "__main__":

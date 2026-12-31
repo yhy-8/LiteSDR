@@ -627,9 +627,17 @@ def _check_periodic_impulse_emi(env: np.ndarray, sr_hz: float) -> dict[str, Any]
             if t_norm > 1e-6:
                 corr_mean = float(np.mean(fn @ (tmpl / t_norm)))
 
+    # Voiced human speech also puts stable pitch harmonics (e.g. ~73 Hz glottal pulses)
+    # into the AM envelope, but with much shallower envelope CV. Require a deeply
+    # impulsive envelope, and for low pitch (<150 Hz, overlapping adult voice) demand
+    # a nearly pure, highly repeatable comb before calling it mechanical clock EMI.
     is_emi = (
-        (harm_count >= 3 and energy_ratio >= 0.40 and corr_mean >= 0.58)
-        or (harm_count >= 4 and energy_ratio >= 0.30 and corr_mean >= 0.65)
+        raw_cv >= 0.40
+        and (
+            (harm_count >= 3 and energy_ratio >= 0.40 and corr_mean >= 0.58)
+            or (harm_count >= 4 and energy_ratio >= 0.30 and corr_mean >= 0.65)
+        )
+        and (f_fund >= 150.0 or (energy_ratio >= 0.65 and corr_mean >= 0.90))
     )
     return {
         "periodic_emi": bool(is_emi),
@@ -802,9 +810,15 @@ def _analyze_modulation_and_stability(
             db_fc = (10.0 * np.log10(p_fc + 1e-12)).astype(np.float32, copy=False)
             fl_fc, sig_fc = _robust_local_floor(db_fc, fc_fft // 2, min(fc_fft // 2 - 2, max(32, int(35_000.0 / fc_bin_hz))))
             fine_comb = _check_fine_spectral_comb(db_fc, sr_hz, fc_fft // 2, fl_fc, sig_fc)
-            if sr_hz >= 24_000 and bw_scale != "wide":
+            if sr_hz >= 16_000 and bw_scale != "wide":
                 fc_abs = np.abs((np.arange(fc_fft, dtype=np.float64) - fc_fft / 2.0) * fc_bin_hz)
-                ref_m = (fc_abs >= 6_000.0) & (fc_abs <= min(sr_hz * 0.42, 18_000.0))
+                if sr_hz >= 24_000:
+                    ref_lo, ref_hi = 6_000.0, min(sr_hz * 0.42, 18_000.0)
+                else:
+                    # Low-rate Sentinel captures (airband/NFM ~16-24 kS/s): keep the reference
+                    # band inside the decimator flat passband to avoid filter-rolloff bias.
+                    ref_lo, ref_hi = 3_600.0, min(sr_hz * 0.30, 5_000.0)
+                ref_m = (fc_abs >= ref_lo) & (fc_abs <= ref_hi)
                 sb_lo = max(400.0, fc_bin_hz * 6.0)
                 sb_m = (fc_abs >= sb_lo) & (fc_abs <= 3_500.0)
                 if int(np.sum(ref_m)) >= 16 and int(np.sum(sb_m)) >= 8:
@@ -981,7 +995,7 @@ def _check_bandplan_prior(
 
     max_bw = float(bp.get("max_bw_hz") or 0)
     bw_sane = True
-    if max_bw > 0 and obw_hz > 0 and bw_scale != "wide":
+    if max_bw > 0 and obw_hz > 0:
         bw_sane = obw_hz <= max_bw * 1.8
 
     return {
@@ -1067,9 +1081,9 @@ def _build_signal_features(
     sb_max_ex = float(mod.get("sb_max_ex_db", 0.0)) if has_iq else 0.0
     has_real_sb = (
         (not sb_checked)
-        or (sb_p90_ex >= 1.5)
-        or (sb_max_ex >= 7.5 and sb_med_ex >= 0.4)
-        or (sb_max_ex >= 11.0)
+        or (sb_p90_ex >= 2.0)
+        or (sb_max_ex >= 24.0 and sb_med_ex >= 1.5)
+        or (sb_max_ex >= 28.0)
     )
     return SignalFeatures(
         cs=cs,
@@ -1134,7 +1148,7 @@ def _match_dead_carrier_or_narrow_cw(f: SignalFeatures) -> Optional[ProfileMatch
             track_narrow_drift=True,
         )
     if f.sb_checked and f.obw_hz <= 1_800.0 and f.carrier_dominance >= 0.85 and not f.has_real_sidebands:
-        if f.narrow_env_cv >= 0.22:
+        if f.narrow_env_cv >= 0.35 and f.inst_freq_mad_hz < 200.0:
             return ProfileMatch(
                 kind="cw",
                 sub_label="CW 电报",
@@ -1644,6 +1658,7 @@ def _pack_result(
             "spectral_flatness": cs["spectral_flatness"],
             "obw_hz": cs["obw_hz"],
             "bw_scale": cs["bw_scale"],
+            "bw_sane": bool(bp_chk.get("bw_sane", True)),
             "core_to_shoulder_db": cs["core_to_shoulder_db"],
             "shoulder_spur_count": cs["shoulder_spur_count"],
             "core_energy_ratio": cs["core_energy_ratio"],
@@ -1693,12 +1708,18 @@ def inspect_wideband_candidate(
         is_live=True,
         sample_duration_sec=0.15,
     )
-    obvious = (
+    obvious_comb = (
         res["verdict"] == "interference"
         and res["confidence"] >= 85
         and (comb["comb_order"] >= 3 and (cs["shoulder_spur_count"] >= 2 or cs["core_to_shoulder_db"] < 9.0))
     )
-    res["is_obvious_interference"] = bool(obvious)
+    bp_max_bw = float((bp or {}).get("max_bw_hz") or 0.0)
+    obvious_bw = bool(
+        bp_max_bw > 0.0
+        and not bp_chk.get("bw_sane", True)
+        and float(cs.get("obw_hz", 0.0)) >= bp_max_bw * 2.2
+    )
+    res["is_obvious_interference"] = bool(obvious_comb or obvious_bw)
     return res
 
 
@@ -1721,10 +1742,15 @@ def inspect_signal_physics(
     bp = lookup_bandplan(freq_hz, custom_bandplan)
 
     # 1. Mode-independent core/shoulder & intrinsic OBW measurement
+    # Prefer the baseband IQ when its sample rate covers this band's typical channel width;
+    # the raw wideband PSD is much coarser for narrowband airband/NFM captures.
     use_wb_for_cs = False
     if wideband_spec_db is not None and wideband_sr_hz and wideband_spec_db.size >= 256:
         wb_bin = float(wideband_sr_hz) / float(wideband_spec_db.size)
-        if wb_bin <= 750.0 or (iq is None or iq.size < 512):
+        bp_max_bw = float((bp or {}).get("max_bw_hz") or 0.0)
+        req_sr = max(10_000.0, bp_max_bw * 1.1) if bp_max_bw > 0.0 else 12_000.0
+        iq_covers_band = iq is not None and iq.size >= 512 and float(sample_rate_hz) >= req_sr
+        if (not iq_covers_band) and (wb_bin <= 750.0 or iq is None or iq.size < 512):
             use_wb_for_cs = True
 
     if use_wb_for_cs and wideband_spec_db is not None and wideband_sr_hz:

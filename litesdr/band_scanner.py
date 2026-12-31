@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from .bandplan import infer_fallback_bw
+from .bandplan import infer_channel_profile, infer_fallback_bw, lookup_bandplan
 from .bookmarks import format_frequency
 from .dsp import MODE_SPECS, clamp_mode_bandwidth, compute_avg_psd_power, get_hann_window
 from .sdr_device import BaseSDRDevice, DeviceInfo
@@ -62,6 +62,69 @@ def analyze_spectrum_thresholds(inner_db: np.ndarray) -> dict[str, float]:
         "auto_min_peak_db": round(auto_min_peak_db, 1),
         "strong_min_peak_db": round(strong_min_peak_db, 1),
     }
+
+
+def measure_peak_local_metrics(
+    db: np.ndarray,
+    peak_bin: int,
+    *,
+    bin_hz: float,
+    margin: int,
+    half_window_hz: float,
+) -> tuple[float, float]:
+    """Return `(local_prominence_db, occupied_width_hz)` for a spectral peak.
+
+    The local floor is the median of a ring around the expected channel core (excluding
+    the peak core and the window DC bin). Flat/broadband noise humps therefore have tiny
+    prominence, while real narrowband carriers stand well above their local surroundings.
+    Width is contiguous support above the local floor + 3 dB (used for bandplan sanity).
+    """
+    n = int(db.size)
+    pbin = max(0, min(n - 1, int(peak_bin)))
+    val = float(db[pbin])
+    core_bins = max(2, int(math.ceil(max(1_000.0, float(half_window_hz) * 1.2) / max(1e-6, bin_hz))))
+    ring_span_hz = max(20_000.0, float(half_window_hz) * 4.0)
+    outer_bins = core_bins + max(4, int(round(ring_span_hz / max(1e-6, bin_hz))))
+    m = max(0, int(margin))
+    lo = max(m, pbin - outer_bins)
+    hi = min(n - m, pbin + outer_bins + 1)
+    idx = np.arange(lo, hi)
+    if idx.size:
+        keep = (np.abs(idx - pbin) > core_bins) & (np.abs(idx - (n // 2)) > 2)
+        ring = db[idx[keep]]
+    else:
+        ring = np.empty(0, dtype=np.float32)
+    if ring.size < 4:
+        inner = db[m : n - m] if n > 2 * m else db
+        local_floor = float(np.median(inner)) if inner.size else val
+    else:
+        local_floor = float(np.median(ring))
+    prominence = max(0.0, val - local_floor)
+
+    thr = max(local_floor + 3.0, val - 20.0)
+    gap_allow = 2
+    left = pbin
+    gap = 0
+    for i in range(pbin - 1, m - 1, -1):
+        if float(db[i]) >= thr:
+            left = i
+            gap = 0
+        else:
+            gap += 1
+            if gap >= gap_allow:
+                break
+    right = pbin
+    gap = 0
+    for i in range(pbin + 1, n - m):
+        if float(db[i]) >= thr:
+            right = i
+            gap = 0
+        else:
+            gap += 1
+            if gap >= gap_allow:
+                break
+    width_hz = max(bin_hz, float(right - left + 1) * bin_hz)
+    return prominence, width_hz
 
 
 def _compute_window_psd_db(
@@ -239,14 +302,33 @@ def sweep_rf_band(
 
                 mid = inner[1:-1]
                 mask = (mid >= req_pk) & ((mid - floor_db) >= req_snr) & (mid >= inner[:-2]) & (mid >= inner[2:])
+                dc_skip_bins = max(2, int(math.ceil(1500.0 / max(1.0, bin_hz))))
+                min_prom = max(8.0, min(12.0, float(req_snr) * 0.55))
                 for idx in (np.flatnonzero(mask) + 1).tolist():
                     val = float(inner[idx])
                     snr = val - floor_db
                     bin_idx = margin + idx
+                    # Hardware DC offset sits at the scan window center; never treat it as a signal.
+                    if abs(bin_idx - fft_n / 2.0) <= dc_skip_bins:
+                        continue
                     f_hz = int(round(cur_center + (bin_idx - fft_n / 2.0) * bin_hz))
                     if lo <= f_hz <= hi:
                         if step_hz >= 25_000:
                             f_hz = int(round(f_hz / step_hz) * step_hz)
+                        lo_off, hi_off, _, _ = infer_channel_profile(f_hz)
+                        prom, width_hz = measure_peak_local_metrics(
+                            db,
+                            bin_idx,
+                            bin_hz=bin_hz,
+                            margin=margin,
+                            half_window_hz=max(abs(lo_off), abs(hi_off)),
+                        )
+                        if prom < min_prom:
+                            continue
+                        bp = lookup_bandplan(f_hz)
+                        max_bw = float((bp or {}).get("max_bw_hz") or 0.0)
+                        if max_bw > 0.0 and width_hz > max_bw * 2.0:
+                            continue
                         wbh = wb_inspector(db, cur_center, sr, f_hz) if wb_inspector is not None else None
                         peaks.append((f_hz, val, snr, wstats, wbh))
 

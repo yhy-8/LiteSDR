@@ -226,12 +226,23 @@ def _analyze_iq_spectrum(
     else:
         bw3 = 0.0
 
+    # Sideband occupancy: real AM/NFM voice spreads energy across the channel; a pure
+    # carrier or noisy spur leaves almost all non-peak bins at the noise floor (+<=4 dB).
+    win_vals = db[win_idx]
+    if win_vals.size >= 5:
+        pk_local = int(np.argmax(win_vals))
+        sb_mask = np.ones(win_vals.size, dtype=bool)
+        sb_mask[max(0, pk_local - 2) : min(win_vals.size, pk_local + 3)] = False
+        sideband_frac = float(np.mean(win_vals[sb_mask] >= floor + 4.0)) if np.any(sb_mask) else 1.0
+    else:
+        sideband_frac = 0.0
     return {
         "peak_offset_hz": peak_offset,
         "centroid_hz": centroid_hz,
         "peak_snr_db": peak_snr,
         "peak_frac_near": frac_near,
         "occupied_bw_hz": bw3,
+        "sideband_frac_db4": round(sideband_frac, 4),
     }
 
 
@@ -255,7 +266,10 @@ def _candidate_modes(sr: int, telemetry: Optional[dict[str, Any]]) -> list[tuple
 
     out: list[tuple[str, int]] = []
     for mode in order:
-        req_bw = auto_bw if (mode == preferred and auto_bw > 0) else _DEFAULT_MODE_BW[mode]
+        default_bw = _DEFAULT_MODE_BW[mode]
+        # Never let a narrow adaptive OBW estimate starve speech verification: VAD needs
+        # the full voice channel (e.g. airband AM 10 kHz), not just the carrier core.
+        req_bw = max(default_bw, auto_bw) if (mode == preferred and auto_bw > 0) else default_bw
         bw = clamp_mode_bandwidth(mode, req_bw, sample_rate_hz=sr, audio_rate_hz=PREVIEW_SR)
         out.append((mode, bw))
     return out
@@ -298,6 +312,7 @@ def recognize_capture(
         "peak_snr_db": 0.0,
         "occupied_bw_hz": 0.0,
         "peak_frac_near": 0.0,
+        "sideband_frac_db4": 0.0,
         "vad_backend": detector.vad_backend,
         "_audio48": None,
     }
@@ -317,11 +332,20 @@ def recognize_capture(
             "peak_snr_db": round(peak_snr, 1),
             "peak_frac_near": round(spec["peak_frac_near"], 3),
             "occupied_bw_hz": round(spec["occupied_bw_hz"], 1),
+            "sideband_frac_db4": round(float(spec.get("sideband_frac_db4", 0.0)), 4),
         }
     )
     if peak_snr < float(cfg.get("peak_snr_min_db", 5.5)):
         out["category"] = "wideband_or_noise"
         out["reason"] = f"peak SNR {peak_snr:.1f} dB below speech gate"
+        return out
+
+    # A pure narrow carrier/noisy spur leaves almost all non-peak channel bins at noise.
+    # Real AM/NFM voice spreads sideband energy across the channel; reject before VAD.
+    sb_frac = float(spec.get("sideband_frac_db4", 1.0))
+    if sr >= 14_000 and sb_frac < 0.10:
+        out["category"] = "narrow_carrier"
+        out["reason"] = f"sideband occupancy {sb_frac:.2f} below speech gate"
         return out
 
     min_vad_sec = float(cfg.get("min_vad_sec", 0.8))

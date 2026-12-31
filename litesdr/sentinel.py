@@ -469,7 +469,7 @@ class SentinelAgent:
             snap["active_demod_mode"] = None
             snap["active_demod_bw_hz"] = None
         snap["auto_analysis"] = self._get_live_auto_stats(snap["running"], cached_auto)
-        snap["ignores"] = self.store.list_ignores()
+        snap["ignore_count"] = self.store.count_ignores()
         core_ready = self.recognition_models.core_ready()
         snap["recognition"] = {
             **rec_cfg,
@@ -701,7 +701,9 @@ class SentinelAgent:
         if not wb_health.get("is_obvious_interference"):
             return False
         self._blocked_count_session += 1
-        self._mark_cooldown(freq_hz, tol_hz=tol_hz, duration_sec=_PHYSICS_FILTER_COOLDOWN_SEC)
+        # Stage-1 rejects are cheap (no capture is started); keep the cooldown short so a
+        # wideband bump near a real channel never hides that channel for minutes.
+        self._mark_cooldown(freq_hz, tol_hz=tol_hz, duration_sec=5.0)
         conf = int(wb_health.get("confidence", 85))
         self._status_text = f"🛡 快筛拦截干扰 {freq_hz/1e6:.4f}M ({conf}%)"
         return True
@@ -770,8 +772,7 @@ class SentinelAgent:
         bin_hz = sr / float(fft_n)
         margin = int(fft_n * _CHUNK_MARGIN_RATIO)
         inner = db[margin : fft_n - margin]
-        stats = analyze_spectrum_thresholds(inner)
-        floor_db = stats["floor_db"]
+        stats = dict(analyze_spectrum_thresholds(inner))
 
         center_f = fft_n / 2.0 + vfo_off_hz / bin_hz
         lo = max(0, int(math.floor(center_f + lo_off / bin_hz)))
@@ -779,8 +780,70 @@ class SentinelAgent:
         if hi <= lo:
             cb = max(0, min(fft_n - 1, int(round(center_f))))
             lo, hi = max(0, cb - 1), min(fft_n, cb + 2)
-        peak_db = float(np.max(db[lo:hi])) if hi > lo else floor_db
-        return peak_db, floor_db, max(0.0, peak_db - floor_db), stats, pwr_s
+
+        # Local floor around the target channel (not the whole 2.4 MHz span): broadband
+        # noise shelves inside the channel must not masquerade as high-SNR signals.
+        tbin = int(round(center_f))
+        core_bins = max(1, int(math.ceil(max(abs(lo_off), abs(hi_off)) / max(1e-6, bin_hz))) + 1)
+        ring_outer_bins = core_bins + max(
+            4, int(round(max(40_000.0, 1.5 * win_span) / max(1e-6, bin_hz)))
+        )
+        rlo = max(0, tbin - ring_outer_bins)
+        rhi = min(fft_n, tbin + ring_outer_bins + 1)
+        idx = np.arange(rlo, rhi)
+        if idx.size:
+            keep = (np.abs(idx - tbin) > core_bins) & (np.abs(idx - (fft_n // 2)) > 2)
+            ring = db[idx[keep]]
+        else:
+            ring = np.empty(0, dtype=np.float32)
+        if ring.size >= 4:
+            local_floor_db = float(np.median(ring))
+        else:
+            local_floor_db = float(stats["floor_db"])
+        local_snr_db = max(0.0, float(np.max(db[lo:hi])) - local_floor_db) if hi > lo else 0.0
+
+        # In-channel prominence: a narrow carrier/voice occupies far fewer bins than the
+        # whole detection window; a flat broadband shelf fills it and has low prominence.
+        win_db = db[lo:hi]
+        if win_db.size:
+            win_prom_db = max(0.0, float(np.max(win_db)) - float(np.median(win_db)))
+            peak_db = float(np.max(win_db))
+        else:
+            win_prom_db = 0.0
+            peak_db = local_floor_db
+        effective_snr_db = min(local_snr_db, win_prom_db)
+        stats["local_floor_db"] = round(local_floor_db, 1)
+        stats["local_snr_db"] = round(local_snr_db, 1)
+        stats["window_prominence_db"] = round(win_prom_db, 1)
+        return peak_db, local_floor_db, max(0.0, effective_snr_db), stats, pwr_s
+
+    def _capture_offset_hz(self, detect_window_hz: tuple[float, float]) -> int:
+        sr = int(getattr(self.engine.demod, "sample_rate_hz", 0) or 2_400_000)
+        half = max(abs(float(detect_window_hz[0])), abs(float(detect_window_hz[1])))
+        needed = int(math.ceil(half * 1.8 + 20_000.0))
+        offset = max(100_000, needed)
+        return max(20_000, min(offset, int(sr * 0.40)))
+
+    def _tune_with_dc_offset(self, freq_hz: int, detect_window_hz: tuple[float, float]) -> float:
+        """Tune hardware center off-target so the RTL-SDR DC spike never lands in the channel."""
+        info = getattr(self.engine, "info", None)
+        fmin = int(getattr(info, "freq_min_hz", 50_000_000)) if info is not None else 50_000_000
+        fmax = int(getattr(info, "freq_max_hz", 1_766_000_000)) if info is not None else 1_766_000_000
+        target = int(freq_hz)
+        offset = self._capture_offset_hz(detect_window_hz)
+        center: Optional[int] = None
+        for cand in (target - offset, target + offset):
+            if fmin <= cand <= fmax:
+                center = int(cand)
+                break
+        if center is None:
+            center = max(fmin, min(fmax, target))
+        self.engine.tune_internal(center, recenter=True)
+        sdr = getattr(self.engine, "sdr", None)
+        actual_center = int(getattr(sdr, "center_freq_hz", center)) if sdr is not None else center
+        vfo_off = float(target - actual_center)
+        self.engine.set_vfo_display_internal(target, vfo_off)
+        return vfo_off
 
     def _alloc_capture_paths(self, freq_hz: int) -> tuple[str, str, str, str]:
         ts_file = time.strftime("%Y%m%d_%H%M%S")
@@ -961,16 +1024,21 @@ class SentinelAgent:
                             verdict = mid_h.get("verdict")
                             conf = int(mid_h.get("confidence", 0))
                             is_bm = band_key == "bookmarks"
+                            mh_metrics = mid_h.get("metrics") or {}
+                            bw_mismatch = (
+                                mh_metrics.get("bw_sane") is False
+                                and float(mh_metrics.get("snr_db") or 0.0) >= 8.0
+                            )
                             reject = False
                             if self.noise_filter_mode in ("balanced", "speech"):
                                 if (verdict == "interference" and conf >= 80) or (
                                     verdict == "carrier" and conf >= 80 and not is_bm
-                                ):
+                                ) or bw_mismatch:
                                     reject = True
                             elif self.noise_filter_mode == "strict":
                                 if (verdict == "interference" and conf >= 72) or (
                                     verdict == "carrier" and conf >= 75 and not is_bm
-                                ):
+                                ) or bw_mismatch:
                                     reject = True
                             if reject:
                                 end_reason = "physics_filtered"
@@ -1050,14 +1118,20 @@ class SentinelAgent:
         try:
             if not use_current_span:
                 self._status_text = f"锁定 {freq_hz/1e6:.4f}M [{trigger_tag or '信号'}]"
-                self.engine.tune_internal(freq_hz, recenter=True)
-                vfo_off = 0.0
+                vfo_off = self._tune_with_dc_offset(freq_hz, win_hz)
                 if self._stop_evt.wait(0.08):
                     return
             else:
                 center = self.engine.sdr.center_freq_hz if self.engine.sdr else freq_hz
                 vfo_off = float(freq_hz - center)
-                self.engine.set_vfo_display_internal(freq_hz, vfo_off)
+                max_half = max(abs(float(win_hz[0])), abs(float(win_hz[1])))
+                min_guard = max(30_000.0, max_half * 2.0 + 20_000.0)
+                if abs(vfo_off) < min_guard:
+                    vfo_off = self._tune_with_dc_offset(freq_hz, win_hz)
+                    if self._stop_evt.wait(0.08):
+                        return
+                else:
+                    self.engine.set_vfo_display_internal(freq_hz, vfo_off)
 
             # Enter recording phase AFTER tuning settles so live monitor audio has zero tuning pop
             self._phase = "recording"
@@ -1324,6 +1398,9 @@ class SentinelAgent:
                     self.store._remove_file_quietly(clip_path)
             with self._lock:
                 self._recognition_kept_session += 1
+                # A kept speech capture resets the non-speech reject streak so interleaved
+                # noise bursts cannot suppress an active voice channel for suppress_sec.
+                self._recognition_rejects.pop(int(round(int(freq_hz) / 12_500.0)) * 12_500, None)
         self._events_captured_session += 1
         if recognition is not None and recognition.get("verdict") == "speech":
             self._status_text = f"🗣 已录语音 {freq_hz/1e6:.4f}M ({duration_sec:.1f}s)"
@@ -1507,7 +1584,7 @@ class SentinelAgent:
                 int(center - sr * 0.42),
                 int(center + sr * 0.42),
                 tol_hz=tol_hz,
-                max_quiet=12,
+                max_quiet=60,
             )
 
         self._status_text = f"守候中 · 当前视宽 [{self._active_strategy_summary()}]"
@@ -1572,7 +1649,7 @@ class SentinelAgent:
                 if learning
                 else f"轮询收藏 · {bm['name']} ({f_hz/1e6:.3f}M)"
             )
-            self.engine.tune_internal(f_hz, recenter=True)
+            self._tune_with_dc_offset(f_hz, (lo_off, hi_off))
             if self._stop_evt.wait(0.20):
                 return
             spec = self.engine.get_latest_spectrum()
@@ -1625,7 +1702,7 @@ class SentinelAgent:
                 if snr >= max(4.5, rf_stats["auto_snr_db"] * 0.65):
                     self._tracker.upsert(f_hz, snr, "bookmarks", tol_hz=bm_tol)
                 else:
-                    self._tracker.decay_region([], f_hz - bm_tol, f_hz + bm_tol, tol_hz=bm_tol, max_quiet=6)
+                    self._tracker.decay_region([], f_hz - bm_tol, f_hz + bm_tol, tol_hz=bm_tol, max_quiet=30)
 
         if learning:
             self._tracker.advance_pass("bookmarks", req_passes)
@@ -1679,7 +1756,7 @@ class SentinelAgent:
 
             if self._uses_baseline:
                 seen_freqs = [int(st["freq_hz"]) for st in stations]
-                self._tracker.decay_region(seen_freqs, b_lo, b_hi, tol_hz=tol_hz, max_quiet=6)
+                self._tracker.decay_region(seen_freqs, b_lo, b_hi, tol_hz=tol_hz, max_quiet=60)
 
             candidates: list[tuple[dict[str, Any], str]] = []
             for st in stations:

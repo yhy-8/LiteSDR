@@ -278,14 +278,27 @@ class EventStore(SQLiteStoreBase):
                 self._maybe_vacuum_locked()
         return None
 
-    def list_events(self, limit: int = 80, *, compact: bool = False) -> list[dict[str, Any]]:
+    def list_events_page(self, limit: int = 20, offset: int = 0, *, compact: bool = False) -> dict[str, Any]:
+        lim = max(1, int(limit))
+        off = max(0, int(offset))
         self.sync_with_disk(vacuum_if_changed=False)
         with self._lock, self._conn() as c:
+            total = int(c.execute("SELECT COUNT(*) FROM raw_captures").fetchone()[0])
             rows = c.execute(
-                "SELECT * FROM raw_captures ORDER BY created_at DESC, id DESC LIMIT ?",
-                (int(limit),),
+                "SELECT * FROM raw_captures ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (lim, off),
             ).fetchall()
-            return [self._row_to_dict(r, compact=compact) for r in rows]
+            events = [self._row_to_dict(r, compact=compact) for r in rows]
+        return {
+            "events": events,
+            "total": total,
+            "limit": lim,
+            "offset": off,
+            "has_more": off + len(events) < total,
+        }
+
+    def list_events(self, limit: int = 80, offset: int = 0, *, compact: bool = False) -> list[dict[str, Any]]:
+        return self.list_events_page(limit=limit, offset=offset, compact=compact)["events"]
 
     def _remove_clips_locked(self, ev_id: str) -> None:
         key = os.path.basename(str(ev_id).strip())
@@ -444,8 +457,20 @@ class EventStore(SQLiteStoreBase):
             self._maybe_vacuum_locked()
         return []
 
-    def _list_ignores_locked(self, c: sqlite3.Connection) -> list[dict[str, Any]]:
-        rows = c.execute("SELECT * FROM ignore_list ORDER BY freq_hz ASC").fetchall()
+    def _list_ignores_locked(
+        self,
+        c: sqlite3.Connection,
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        if limit is None:
+            rows = c.execute("SELECT * FROM ignore_list ORDER BY freq_hz ASC, id ASC").fetchall()
+        else:
+            rows = c.execute(
+                "SELECT * FROM ignore_list ORDER BY freq_hz ASC, id ASC LIMIT ? OFFSET ?",
+                (int(limit), int(offset)),
+            ).fetchall()
         return [
             {
                 **dict(r),
@@ -458,6 +483,24 @@ class EventStore(SQLiteStoreBase):
     def list_ignores(self) -> list[dict[str, Any]]:
         with self._lock, self._conn() as c:
             return self._list_ignores_locked(c)
+
+    def list_ignores_page(self, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        lim = max(1, int(limit))
+        off = max(0, int(offset))
+        with self._lock, self._conn() as c:
+            total = int(c.execute("SELECT COUNT(*) FROM ignore_list").fetchone()[0])
+            ignores = self._list_ignores_locked(c, limit=lim, offset=off)
+        return {
+            "ignores": ignores,
+            "total": total,
+            "limit": lim,
+            "offset": off,
+            "has_more": off + len(ignores) < total,
+        }
+
+    def count_ignores(self) -> int:
+        with self._lock, self._conn() as c:
+            return int(c.execute("SELECT COUNT(*) FROM ignore_list").fetchone()[0])
 
     def is_ignored(self, freq_hz: int) -> bool:
         f = int(freq_hz)

@@ -229,20 +229,31 @@ class RecordingStore(SQLiteStoreBase):
         """Persist offline re-demodulation preview metadata so audio & '?' tooltip restore on reload."""
         self._update_preview_meta("sessions", sid, preview_meta, _REPLAY_PREVIEW_META_KEYS)
 
-    def list_sessions(self, limit: int = 80) -> list[dict[str, Any]]:
+    def list_sessions_page(self, limit: int = 20, offset: int = 0) -> dict[str, Any]:
+        lim = max(1, int(limit))
+        off = max(0, int(offset))
         self.sync_with_disk(vacuum_if_changed=False)
         with self._lock, self._conn() as c:
             total = int(c.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
             rows = c.execute(
-                "SELECT * FROM sessions ORDER BY created_at DESC, id DESC LIMIT ?",
-                (int(limit),),
+                "SELECT * FROM sessions ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                (lim, off),
             ).fetchall()
             out = []
             for idx, r in enumerate(rows):
                 d = self._row_to_dict(r)
-                d["display_no"] = max(1, total - idx)
+                d["display_no"] = max(1, total - (off + idx))
                 out.append(d)
-            return out
+        return {
+            "sessions": out,
+            "total": total,
+            "limit": lim,
+            "offset": off,
+            "has_more": off + len(out) < total,
+        }
+
+    def list_sessions(self, limit: int = 80, offset: int = 0) -> list[dict[str, Any]]:
+        return self.list_sessions_page(limit=limit, offset=offset)["sessions"]
 
     def get_session(self, sid: str, include_waterfall: bool = True) -> Optional[dict[str, Any]]:
         key = str(sid)

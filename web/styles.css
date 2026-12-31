@@ -526,6 +526,14 @@ details.sent-fold .fold-body {
 .session-item:hover { border-color: #3c506b; }
 .session-item.selected { border-color: var(--accent); background: rgba(56, 189, 248, 0.10); }
 
+.pager {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-shrink: 0; padding-top: 6px; border-top: 1px solid var(--border);
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+}
+.pager button { padding: 3px 8px; font-size: 11px; }
+.pager button:disabled { opacity: 0.4; cursor: not-allowed; }
+
 .rf-group-bar {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
 }

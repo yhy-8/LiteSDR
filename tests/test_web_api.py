@@ -144,6 +144,106 @@ class WebApiTest(unittest.TestCase):
                 )
                 self.assertEqual(code, 200)
 
+    def test_paginated_events_ignores_and_recordings_api(self) -> None:
+        es = self.engine.sentinel.store
+        rs = self.engine.session_recorder.store
+        es.clear_events()
+        es.clear_ignores()
+        rs.clear_sessions()
+        try:
+            for i in range(5):
+                iq_name = f"iq_20261206_12000{i}_438500k.sigmf-data"
+                meta_name = f"iq_20261206_12000{i}_438500k.sigmf-meta"
+                with open(os.path.join(es.raw_dir, iq_name), "wb") as f:
+                    f.write(b"\x00" * 8)
+                with open(os.path.join(es.raw_dir, meta_name), "w", encoding="utf-8") as f:
+                    f.write("{}")
+                es.add_capture(
+                    created_at=f"2026-12-06 12:00:0{i}", ended_at=f"2026-12-06 12:00:1{i}",
+                    freq_hz=438_500_000 + i * 1000, sample_rate_hz=48_000, duration_sec=1.0,
+                    peak_db=-40.0, noise_floor_db=-90.0, snr_db=50.0, occupied_bw_hz=10_000,
+                    end_reason="signal_ended", iq_file=iq_name, meta_file=meta_name,
+                    file_size_bytes=8, telemetry={},
+                )
+                es.add_ignore(100_000_000 * (i + 1), tolerance_hz=1_000, reason=f"ign{i}")
+                wav_name = f"rec_20261206_12000{i}.wav"
+                raw_name = f"rec_20261206_12000{i}.sdrraw"
+                with open(os.path.join(rs.recordings_dir, wav_name), "wb") as f:
+                    f.write(b"RIFF0000WAVE")
+                with open(os.path.join(rs.recordings_dir, raw_name), "wb") as f:
+                    f.write(b"LSDRRAW1" + b"\x00" * 16)
+                rs.add_session(
+                    {
+                        "created_at": f"2026-12-06 12:00:0{i}", "ended_at": f"2026-12-06 12:00:1{i}",
+                        "trigger_type": "continuous", "iq_mode": "full_span", "iq_format": "cu8",
+                        "duration_sec": 1.0, "wav_file": wav_name, "raw_file": raw_name,
+                        "segments": [{"tuned_hz": 100_000_000, "center_hz": 100_000_000, "sample_rate_hz": 2_400_000, "mode": "WFM"}],
+                    },
+                    wav_bytes=12, raw_bytes=24,
+                )
+
+            _ds, _dct, draw = self._get("/api/sentinel/events?compact=1")
+            ev_default = json.loads(draw.decode("utf-8"))
+            self.assertEqual(ev_default["limit"], 10)
+            self.assertEqual(len(ev_default["events"]), 5)
+
+            status, _ct, raw = self._get("/api/sentinel/events?limit=2&offset=0&compact=1")
+            self.assertEqual(status, 200)
+            ev0 = json.loads(raw.decode("utf-8"))
+            self.assertEqual((ev0["total"], ev0["limit"], ev0["offset"], ev0["has_more"]), (5, 2, 0, True))
+            self.assertEqual(len(ev0["events"]), 2)
+            self.assertIn("sentinel", ev0)
+            self.assertEqual(ev0["sentinel"]["ignore_count"], 5)
+            self.assertNotIn("ignores", ev0["sentinel"])
+            _s, _ct, raw1 = self._get("/api/sentinel/events?limit=2&offset=2&compact=1")
+            ev1 = json.loads(raw1.decode("utf-8"))
+            self.assertEqual([e["id"] for e in ev0["events"] + ev1["events"]], [
+                "iq_20261206_120004_438500k", "iq_20261206_120003_438500k",
+                "iq_20261206_120002_438500k", "iq_20261206_120001_438500k",
+            ])
+
+            status, _ct, raw = self._get("/api/sentinel/ignores?limit=2&offset=2")
+            self.assertEqual(status, 200)
+            ig = json.loads(raw.decode("utf-8"))
+            self.assertEqual((ig["total"], ig["limit"], ig["offset"], ig["has_more"]), (5, 2, 2, True))
+            self.assertEqual([x["freq_hz"] for x in ig["ignores"]], [300_000_000, 400_000_000])
+            _s, _ct, raw = self._get("/api/sentinel/ignores?limit=2&offset=4")
+            self.assertFalse(json.loads(raw.decode("utf-8"))["has_more"])
+
+            status, _ct, raw = self._get("/api/recordings?limit=2&offset=2")
+            self.assertEqual(status, 200)
+            rec = json.loads(raw.decode("utf-8"))
+            self.assertEqual((rec["total"], rec["limit"], rec["offset"], rec["has_more"]), (5, 2, 2, True))
+            self.assertEqual([s["display_no"] for s in rec["sessions"]], [3, 2])
+            self.assertIn("rec_status", rec)
+
+            _s, _ct, raw = self._get("/api/state?compact=1")
+            st_sent = json.loads(raw.decode("utf-8"))["sentinel"]
+            self.assertEqual(st_sent["ignore_count"], 5)
+            self.assertNotIn("ignores", st_sent)
+
+            for bad in ("/api/sentinel/events?limit=0", "/api/sentinel/events?limit=201", "/api/sentinel/events?offset=-1", "/api/sentinel/ignores?limit=x", "/api/recordings?offset=-5"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(HTTPError) as ctx:
+                        self._get(bad)
+                    self.assertEqual(ctx.exception.code, 400)
+
+            code, res = self._post_json("/api/sentinel/events", {"action": "unignore", "id": ig["ignores"][0]["id"]})
+            self.assertEqual(code, 200)
+            self.assertEqual(res["total"], 5)
+            self.assertIn("has_more", res)
+            self.assertIn("limit", res)
+            self.assertEqual(res["sentinel"]["ignore_count"], 4)
+
+            _s, _ct, raw = self._get("/api/schema")
+            schema = json.loads(raw.decode("utf-8"))
+            self.assertTrue(any(ep["path"] == "/api/sentinel/ignores" for ep in schema["endpoints"]))
+            self.assertTrue(any("limit (1..200" in n for n in schema["notes"]))
+        finally:
+            es.clear_events()
+            es.clear_ignores()
+            rs.clear_sessions()
+
     def test_ui_settings_and_removed_legacy_record_endpoint(self) -> None:
         code, res = self._post_json("/api/settings/ui", {"bandplan_enabled": False})
         self.assertEqual(code, 200)

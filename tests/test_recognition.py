@@ -72,6 +72,18 @@ class RecognitionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             merge_recognition_config(cfg, {"asr_enabled": True})
 
+    def test_candidate_modes_never_shrink_below_voice_default_bandwidth(self) -> None:
+        from litesdr.sentinel_recognition import _candidate_modes
+
+        default_am = next(bw for mode, bw in _candidate_modes(18_461, {"demod_mode": "AM"}) if mode == "AM")
+        narrow_am = next(
+            bw
+            for mode, bw in _candidate_modes(18_461, {"demod_mode": "AM", "auto_bw_hz": 4_500})
+            if mode == "AM"
+        )
+        self.assertEqual(narrow_am, default_am)
+        self.assertGreaterEqual(narrow_am, 8_000)
+
     def test_recognize_capture_speech_no_speech_and_junk_gate(self) -> None:
         sr = 96_000
         cfg = merge_recognition_config(None, None)
@@ -94,6 +106,28 @@ class RecognitionTest(unittest.TestCase):
         self.assertEqual(junk["verdict"], "junk")
         self.assertEqual(junk["category"], "wideband_or_noise")
         self.assertIsNone(junk["_audio48"])
+
+    def test_recognize_capture_rejects_noisy_narrow_carrier_before_vad(self) -> None:
+        sr = 18_461
+        n = int(sr * 1.5)
+        t = np.arange(n, dtype=np.float64) / sr
+        rng = np.random.default_rng(711)
+        iq = (
+            0.02 * np.exp(1j * 2.0 * np.pi * 1_400.0 * t)
+            + (rng.standard_normal(n) + 1j * rng.standard_normal(n)) * 0.022
+        ).astype(np.complex64)
+        det = _FakeDetector(1.0)
+        cfg = merge_recognition_config(None, None)
+        res = recognize_capture(
+            iq,
+            sr,
+            cfg,
+            det,
+            telemetry={"demod_mode": "AM", "detect_window_hz": [-5000.0, 5000.0]},
+        )
+        self.assertEqual(res["verdict"], "junk")
+        self.assertEqual(res["category"], "narrow_carrier")
+        self.assertEqual(det.calls, 0)
 
     def test_recognize_capture_zero_hz_am_adjacent_immunity_and_modes(self) -> None:
         sr = 23_076
@@ -402,6 +436,68 @@ class RecognitionTest(unittest.TestCase):
                 mock_rec.assert_not_called()
             self.assertTrue(os.path.exists(kw4["iq_path"]))
             self.assertEqual(len(agent.store.list_events()), 3)
+
+    def test_speech_keep_resets_recognition_drop_streak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = SentinelAgent(_DummyEngine(), None, tmp, settings=None)  # type: ignore[arg-type]
+            with patch.object(RecognitionModelManager, "core_ready", return_value=True):
+                agent.configure(
+                    noise_filter_mode="speech",
+                    recognition={"suppress_threshold": 2, "suppress_sec": 60.0},
+                )
+
+            freq = 124_451_000
+            agent._handle_recognition_drop(freq, 25_000)
+            self.assertEqual(len(agent._recognition_rejects), 1)
+
+            iq_fn, meta_fn, iq_path, meta_path = agent._alloc_capture_paths(freq)
+            iq = _fm_iq(48_000, seconds=1.0)
+            with open(iq_path, "wb") as f:
+                f.write(complex_to_ci16_bytes(iq))
+            cap = {
+                "end_reason": "signal_ended",
+                "peak_db_max": -25.0,
+                "snr_db_max": 28.0,
+                "floor_samples": [-55.0],
+                "power_timeline": [],
+                "telemetry_buf": [iq[:16_384]],
+                "pwr_max": None,
+            }
+            speech_result = {
+                "verdict": "speech",
+                "category": "narrowband_speech",
+                "reason": "test speech",
+                "modulation": "AM",
+                "bandwidth_hz": 10_000,
+            }
+            with patch.object(agent, "_run_recognition", return_value=(speech_result, None)):
+                agent._archive_capture(
+                    freq_hz=freq,
+                    src_sr=2_400_000,
+                    vfo_off=0.0,
+                    actual_cap_sr=48_000,
+                    duration_sec=1.0,
+                    ts_start_str="2026-12-31 00:00:00",
+                    ts_iso="2026-12-31T00:00:00Z",
+                    iq_filename=iq_fn,
+                    meta_filename=meta_fn,
+                    iq_path=iq_path,
+                    meta_path=meta_path,
+                    trigger_tag="突发信号",
+                    band_key="airband",
+                    detect_window_hz=(-5000.0, 5000.0),
+                    detect_bw_hz=10_000,
+                    tol_hz=25_000,
+                    demod_mode_used="AM",
+                    cap=cap,
+                )
+            self.assertEqual(agent._recognition_rejects, {})
+
+            # Two consecutive non-speech drops are still required to suppress the channel.
+            agent._handle_recognition_drop(freq, 25_000)
+            self.assertFalse(agent._tracker.in_cooldown(freq, tol_hz=25_000))
+            agent._handle_recognition_drop(freq, 25_000)
+            self.assertTrue(agent._tracker.in_cooldown(freq, tol_hz=25_000))
 
 
 if __name__ == "__main__":

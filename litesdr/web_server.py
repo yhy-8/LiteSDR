@@ -26,6 +26,26 @@ from .sentinel import VALID_MONITOR_MODES, VALID_NOISE_FILTER_MODES, VALID_STRAT
 
 WEB_DIR = os.path.join(PROJECT_ROOT, "web")
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
+PAGE_SIZE_DEFAULT = 10
+PAGE_SIZE_MAX = 200
+
+def _parse_page_params(qs: dict[str, list[str]]) -> tuple[int, int]:
+    """Parse validated limit/offset pagination query parameters."""
+    def _int_param(name: str, default: int) -> int:
+        vals = qs.get(name)
+        raw = vals[0] if vals else str(default)
+        try:
+            return int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be an integer") from exc
+
+    limit = _int_param("limit", PAGE_SIZE_DEFAULT)
+    offset = _int_param("offset", 0)
+    if not 1 <= limit <= PAGE_SIZE_MAX:
+        raise ValueError(f"limit must be between 1 and {PAGE_SIZE_MAX}")
+    if offset < 0:
+        raise ValueError("offset must be >= 0")
+    return limit, offset
 
 _STATIC_CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -86,6 +106,7 @@ def build_api_schema() -> dict[str, Any]:
             "Frequencies accept integer Hz (freq_hz/start_hz/end_hz) or human text (text/start_text/end_text, e.g. '433.92M', '98.5').",
             "Sentinel and manual tuner controls are mutually exclusive (returns HTTP 409 code=SENTINEL_ACTIVE while sentinel runs).",
             "Event & session payloads include absolute local file paths (iq_path/meta_path/wav_path/raw_path/preview.file_path).",
+            "Paginated list endpoints (/api/sentinel/events, /api/sentinel/ignores, /api/recordings) accept limit (1..200, default 10) and offset (>=0) and return total/limit/offset/has_more.",
         ],
         "enums": {
             "mode": list(MODES),
@@ -103,10 +124,11 @@ def build_api_schema() -> dict[str, Any]:
             {"method": "GET", "path": "/api/state", "query": {"compact": "1|0 (1 omits bandplan/presets/modes)"}, "desc": "Runtime status, paths, hardware, sentinel & recording state"},
             {"method": "GET", "path": "/api/stream", "desc": "Chunked SSE stream of live spectrum, S-meter, health & status frames"},
             {"method": "GET", "path": "/api/audio/stream", "query": {"source": "live|sentinel"}, "desc": "Chunked 48 kHz mono s16le raw PCM audio stream"},
-            {"method": "GET", "path": "/api/sentinel/events", "query": {"limit": "int (default 80)", "compact": "1|0 (1 omits timeline/sparkline)"}, "desc": "List sentinel SigMF captures"},
+            {"method": "GET", "path": "/api/sentinel/events", "query": {"limit": "int 1..200 (default 10)", "offset": "int>=0 (default 0)", "compact": "1|0 (1 omits timeline/sparkline)"}, "desc": "List sentinel SigMF captures (paginated: events/total/limit/offset/has_more)"},
+            {"method": "GET", "path": "/api/sentinel/ignores", "query": {"limit": "int 1..200 (default 10)", "offset": "int>=0 (default 0)"}, "desc": "List calibrated noise ignore list (paginated: ignores/total/limit/offset/has_more)"},
             {"method": "GET", "path": "/api/sentinel/events/<id>", "desc": "Full single capture detail including telemetry & iq_path"},
             {"method": "GET", "path": "/api/sentinel/recognition/models", "desc": "Optional Silero VAD speech recognition model status (sherpa-onnx)"},
-            {"method": "GET", "path": "/api/recordings", "query": {"limit": "int (default 80)"}, "desc": "List manual/pre-record (.wav + .sdrraw) sessions"},
+            {"method": "GET", "path": "/api/recordings", "query": {"limit": "int 1..200 (default 10)", "offset": "int>=0 (default 0)"}, "desc": "List manual/pre-record (.wav + .sdrraw) sessions (paginated: sessions/total/limit/offset/has_more)"},
             {"method": "GET", "path": "/api/recordings/<id>", "desc": "Single recording session detail with segments & paths"},
             {"method": "GET", "path": "/api/recordings/spectrogram", "query": {"id": "session_id", "t0": "float", "t1": "float", "f0": "float", "f1": "float", "w": "int", "h": "int"}, "desc": "Render on-demand viewport spectrogram from .sdrraw"},
             {"method": "GET", "path": "/api/ai/status", "desc": "Optional AI denoise runtime, models & sentinel status"},
@@ -429,26 +451,22 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"ai": self.engine.ai.get_status()})
 
     def _get_sentinel_events(self, qs: dict[str, list[str]]) -> None:
-        limit = int(qs.get("limit", ["80"])[0])
+        limit, offset = _parse_page_params(qs)
         compact = (qs.get("compact") or [""])[0].lower() in ("1", "true", "yes")
-        self._send_json(
-            {
-                "events": self.engine.sentinel.store.list_events(limit=limit, compact=compact),
-                "sentinel": self.engine.sentinel.get_status(),
-            }
-        )
+        page = self.engine.sentinel.store.list_events_page(limit=limit, offset=offset, compact=compact)
+        self._send_json({**page, "sentinel": self.engine.sentinel.get_status()})
+
+    def _get_sentinel_ignores(self, qs: dict[str, list[str]]) -> None:
+        limit, offset = _parse_page_params(qs)
+        self._send_json(self.engine.sentinel.store.list_ignores_page(limit=limit, offset=offset))
 
     def _get_recognition_models(self, _qs: dict[str, list[str]]) -> None:
         self._send_json({"recognition": self.engine.sentinel.get_recognition_models_status()})
 
     def _get_recordings(self, qs: dict[str, list[str]]) -> None:
-        limit = int(qs.get("limit", ["80"])[0])
-        self._send_json(
-            {
-                "sessions": self.engine.session_recorder.store.list_sessions(limit=limit),
-                "rec_status": self.engine.session_recorder.get_status(),
-            }
-        )
+        limit, offset = _parse_page_params(qs)
+        page = self.engine.session_recorder.store.list_sessions_page(limit=limit, offset=offset)
+        self._send_json({**page, "rec_status": self.engine.session_recorder.get_status()})
 
     def _get_recording_spectrogram(self, qs: dict[str, list[str]]) -> None:
         sid = str((qs.get("id") or [""])[0]).strip()
@@ -635,12 +653,8 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
             store.delete_session(str(body["id"]))
         else:
             raise ValueError(f"Unknown recordings delete action: {action}")
-        self._send_json(
-            {
-                "sessions": store.list_sessions(),
-                "rec_status": self.engine.session_recorder.get_status(),
-            }
-        )
+        page = store.list_sessions_page(limit=PAGE_SIZE_DEFAULT, offset=0)
+        self._send_json({**page, "rec_status": self.engine.session_recorder.get_status()})
 
     def _post_recordings_redemod(self, body: dict[str, Any]) -> None:
         res = self.engine.session_recorder.redemodulate_slice(
@@ -757,7 +771,8 @@ class _SDRRequestHandler(BaseHTTPRequestHandler):
         else:
             raise ValueError(f"Unknown sentinel events action: {action}")
         compact = bool(body.get("compact", True))
-        self._send_json({"events": store.list_events(compact=compact), "sentinel": self.engine.sentinel.get_status()})
+        page = store.list_events_page(limit=PAGE_SIZE_DEFAULT, offset=0, compact=compact)
+        self._send_json({**page, "sentinel": self.engine.sentinel.get_status()})
 
     def _post_recognition_models_download(self, body: dict[str, Any]) -> None:
         status = self.engine.sentinel.start_recognition_model_download(str(body.get("model") or "all"))
@@ -816,6 +831,7 @@ _GET_ROUTES: dict[str, Callable[[_SDRRequestHandler, dict[str, list[str]]], None
     "/api/ai/status": _SDRRequestHandler._get_ai_status,
     "/api/ai/models": _SDRRequestHandler._get_ai_models,
     "/api/sentinel/events": _SDRRequestHandler._get_sentinel_events,
+    "/api/sentinel/ignores": _SDRRequestHandler._get_sentinel_ignores,
     "/api/sentinel/recognition/models": _SDRRequestHandler._get_recognition_models,
     "/api/recordings": _SDRRequestHandler._get_recordings,
     "/api/recordings/spectrogram": _SDRRequestHandler._get_recording_spectrogram,
