@@ -2,9 +2,9 @@
 """LiteSDR — 轻量级 Linux RTL-SDR 工作台.
 
 Usage:
-  ./LiteSDR [服务启动参数]          # 启动 Web + HTTP API 服务（纯网页音频，未插设备也可离线启动）
-  ./LiteSDR info                    # 查看 RTL-SDR 硬件与驱动状态
-  ./LiteSDR <子命令> [参数...]      # 纯 CLI 远程/本机控制运行中的 LiteSDR 服务（零重依赖，毫秒启动）
+  ./LiteSDR.sh [服务启动参数]          # 启动 Web + HTTP API 服务（纯网页音频，未插设备也可离线启动）
+  ./LiteSDR.sh info                    # 查看 RTL-SDR 硬件与驱动状态
+  ./LiteSDR.sh <子命令> [参数...]      # 纯 CLI 远程/本机控制运行中的 LiteSDR 服务（零重依赖，毫秒启动）
 """
 
 from __future__ import annotations
@@ -174,11 +174,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         existing_url = str(existing.get("url", "")) if existing else ""
         loc = f", {existing_url}" if existing_url else ""
         if not args.no_browser and existing_url:
-            print(f"LiteSDR 服务已在运行 ({pid_txt}{loc})，正在打开现有控制面板；命令行控制请使用 ./LiteSDR status 或 ./LiteSDR schema。")
+            print(f"LiteSDR 服务已在运行 ({pid_txt}{loc})，正在打开现有控制面板；命令行控制请使用 ./LiteSDR.sh status 或 ./LiteSDR.sh schema。")
             _open_browser_quietly(existing_url)
             return 0
         print(
-            f"错误: LiteSDR 服务已在运行 ({pid_txt}{loc})，禁止重复启动；请使用 ./LiteSDR status / schema / call 控制。",
+            f"错误: LiteSDR 服务已在运行 ({pid_txt}{loc})，禁止重复启动；请使用 ./LiteSDR.sh status / schema / call 控制。",
             file=sys.stderr,
         )
         return 1
@@ -275,17 +275,17 @@ def _add_device_args(p: argparse.ArgumentParser, rate_default: int | None = 2_40
 
 
 _MAIN_EPILOG = """控制子命令（零重依赖毫秒启动，自动发现本机运行端口，默认输出紧凑 JSON；均支持 --url / LITESDR_URL / --pretty）:
-  LiteSDR info [--json]                      查看 RTL-SDR 硬件与驱动状态（服务占用时自动转查服务）
-  LiteSDR schema                             一次获取全部 HTTP API 端点、参数与合法枚举（Agent 入口）
-  LiteSDR status [--full]                    查看运行中服务的实时状态、配置与本地数据目录路径
-  LiteSDR call [GET|POST] <path> [k=v ...]   直接调用任意 HTTP API（GET 拼查询串，POST 组 JSON 体，支持 --data）
+  ./LiteSDR.sh info [--json]                      查看 RTL-SDR 硬件与驱动状态（服务占用时自动转查服务）
+  ./LiteSDR.sh schema                             一次获取全部 HTTP API 端点、参数与合法枚举（Agent 入口）
+  ./LiteSDR.sh status [--full]                    查看运行中服务的实时状态、配置与本地数据目录路径
+  ./LiteSDR.sh call [GET|POST] <path> [k=v ...]   直接调用任意 HTTP API（GET 拼查询串，POST 组 JSON 体，支持 --data）
 
 示例:
-  ./LiteSDR schema
-  ./LiteSDR status
-  ./LiteSDR call POST /api/tune text=433.92M mode=NFM bandwidth_hz=25000
-  ./LiteSDR call POST /api/sentinel/control action=set_bands enable='["ism433","70cm"]'
-  ./LiteSDR call GET /api/sentinel/events limit=20 compact=1
+  ./LiteSDR.sh schema
+  ./LiteSDR.sh status
+  ./LiteSDR.sh call POST /api/tune text=433.92M mode=NFM bandwidth_hz=25000
+  ./LiteSDR.sh call POST /api/sentinel/control action=set_bands enable='["ism433","70cm"]'
+  ./LiteSDR.sh call GET /api/sentinel/events limit=20 compact=1
 """
 
 

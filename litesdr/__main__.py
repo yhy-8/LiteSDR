@@ -1,4 +1,4 @@
-"""Package entrypoint enabling `python -m litesdr` and `./LiteSDR`."""
+"""Package entrypoint enabling `python -m litesdr` and `./LiteSDR.sh`."""
 
 from __future__ import annotations
 

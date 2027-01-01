@@ -327,6 +327,27 @@ class SignalInspectorTest(unittest.TestCase):
         self.assertFalse(res["metrics"]["periodic_emi"])
         self.assertIn("WFM", res["sub_label"])
 
+    def test_noisy_nfm_voice_with_residual_envelope_am_still_nfm(self) -> None:
+        """Real NFM voice has residual envelope ripple from AGC/noise/multipath; it must
+        not be misclassified as AM voice just because am_mod_index exceeds a tight cap."""
+        iq = _synth_nfm_voice(48_000, 1.2)
+        rng = np.random.default_rng(515)
+        noisy = (iq + 0.15 * (rng.standard_normal(iq.size) + 1j * rng.standard_normal(iq.size))).astype(np.complex64)
+        res = inspect_signal_physics(noisy, 48_000, 438_500_000, mode="NFM")
+        self.assertEqual(res["verdict"], "valid")
+        self.assertEqual(res["suggested_mode"], "NFM")
+        self.assertIn("NFM 语音", res["sub_label"])
+        self.assertGreater(res["metrics"]["inst_freq_std_hz"], 130.0)
+
+    def test_noisy_am_voice_not_misclassified_as_nfm(self) -> None:
+        iq = _synth_am_voice(48_000, 1.2)
+        rng = np.random.default_rng(516)
+        noisy = (iq + 0.04 * (rng.standard_normal(iq.size) + 1j * rng.standard_normal(iq.size))).astype(np.complex64)
+        res = inspect_signal_physics(noisy, 48_000, 121_500_000, mode="NFM")
+        self.assertEqual(res["verdict"], "valid")
+        self.assertEqual(res["suggested_mode"], "AM")
+        self.assertIn("AM 语音", res["sub_label"])
+
     def test_live_tracker_warmup_and_wfm_silence_pause_immunity(self) -> None:
         """Option A warmup emits 'analyzing', then locks onto WFM and resists brief speech pauses."""
         sr = 240_000

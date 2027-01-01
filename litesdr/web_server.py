@@ -100,10 +100,10 @@ def build_api_schema() -> dict[str, Any]:
     return {
         "service": "LiteSDR",
         "cli": {
-            "status": "./LiteSDR status",
-            "schema": "./LiteSDR schema",
-            "call": "./LiteSDR call [GET|POST] <path> [key=val ...] [--data JSON]",
-            "info": "./LiteSDR info --json",
+            "status": "./LiteSDR.sh status",
+            "schema": "./LiteSDR.sh schema",
+            "call": "./LiteSDR.sh call [GET|POST] <path> [key=val ...] [--data JSON]",
+            "info": "./LiteSDR.sh info --json",
         },
         "notes": [
             "GET /api/state?compact=1 and GET /api/sentinel/events?compact=1 omit bulky static/waveform arrays (recommended for Agents).",

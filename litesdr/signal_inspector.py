@@ -736,6 +736,7 @@ def _analyze_modulation_and_stability(
             "syllabic_ratio": 0.0,
             "inst_freq_mad_hz": 0.0,
             "inst_freq_std_hz": 0.0,
+            "inst_freq_span_hz": 0.0,
             "fsk_bimodal": 0.0,
             "kurtosis_excess": 0.0,
             "freq_jitter_hz": 0.0,
@@ -776,7 +777,7 @@ def _analyze_modulation_and_stability(
     elif bw_scale == "medium":
         mod_lpf_hz = min(14_000.0, max(7_500.0, obw_hz * 0.58))
     else:
-        mod_lpf_hz = min(7_500.0, max(6_500.0 if sr_hz >= 24_000 else 3_600.0, obw_hz * 0.70))
+        mod_lpf_hz = min(7_500.0, max(6_500.0 if sr_hz >= 20_000 else 3_600.0, obw_hz * 0.70))
 
     cutoff = min(mod_lpf_hz, nyq * 0.82)
     if cutoff < nyq * 0.78 and z.size >= 64:
@@ -888,6 +889,11 @@ def _analyze_modulation_and_stability(
     med_if = float(np.median(gated_hz))
     inst_freq_mad_hz = float(1.4826 * np.median(np.abs(gated_hz - med_if)))
     inst_freq_std_hz = float(np.std(gated_hz))
+    if gated_hz.size >= 32:
+        _if_p5, _if_p95 = np.percentile(gated_hz, [5.0, 95.0])
+        inst_freq_span_hz = float(max(0.0, _if_p95 - _if_p5))
+    else:
+        inst_freq_span_hz = 0.0
 
     # FSK bimodal / discrete-level score (use light ~7 kHz smoothing at high sample rates so
     # wideband single-sample phase noise averages out while sharp FSK mark/space peaks remain distinct)
@@ -954,6 +960,7 @@ def _analyze_modulation_and_stability(
         "syllabic_ratio": round(syllabic_ratio, 3),
         "inst_freq_mad_hz": round(inst_freq_mad_hz, 1),
         "inst_freq_std_hz": round(inst_freq_std_hz, 1),
+        "inst_freq_span_hz": round(inst_freq_span_hz, 1),
         "fsk_bimodal": round(fsk_bimodal, 3),
         "kurtosis_excess": round(kurtosis_excess, 3),
         "freq_jitter_hz": round(freq_jitter_hz, 1),
@@ -1028,6 +1035,8 @@ class SignalFeatures:
     am_mod_index: float
     syllabic_ratio: float
     inst_freq_mad_hz: float
+    inst_freq_std_hz: float
+    inst_freq_span_hz: float
     fsk_bimodal: float
     periodic_emi: bool
     periodic_freq_hz: float
@@ -1103,6 +1112,8 @@ def _build_signal_features(
         am_mod_index=float(mod.get("am_mod_index", 0.0)) if has_iq else 0.0,
         syllabic_ratio=float(mod.get("syllabic_ratio", 0.0)) if has_iq else 0.0,
         inst_freq_mad_hz=float(mod.get("inst_freq_mad_hz", 0.0)) if has_iq else 0.0,
+        inst_freq_std_hz=float(mod.get("inst_freq_std_hz", 0.0)) if has_iq else 0.0,
+        inst_freq_span_hz=float(mod.get("inst_freq_span_hz", 0.0)) if has_iq else 0.0,
         fsk_bimodal=float(mod.get("fsk_bimodal", 0.0)) if has_iq else 0.0,
         periodic_emi=bool(mod.get("periodic_emi", False)) if has_iq else False,
         periodic_freq_hz=float(mod.get("periodic_freq_hz", 0.0)) if has_iq else 0.0,
@@ -1215,7 +1226,19 @@ def _match_fsk_digital(f: SignalFeatures) -> Optional[ProfileMatch]:
 
 
 def _match_nfm_voice(f: SignalFeatures) -> Optional[ProfileMatch]:
-    if f.has_iq and f.obw_hz <= 32_000.0 and f.env_cv < 0.22 and f.am_mod_index < 0.075 and f.inst_freq_mad_hz >= 220.0:
+    # Real NFM voice carries residual envelope noise from AGC/noise/multipath, so do not
+    # require near-zero AM modulation; require genuine FM modulation and a low
+    # AM-to-envelope ratio (AM speech concentrates envelope variation in speech band).
+    am_ratio = f.am_mod_index / max(1e-6, f.env_cv)
+    if (
+        f.has_iq
+        and f.obw_hz <= 32_000.0
+        and f.inst_freq_mad_hz >= 100.0
+        and f.inst_freq_std_hz >= 130.0
+        and am_ratio <= 0.80
+        and f.env_cv <= 0.55
+        and f.am_mod_index <= 0.35
+    ):
         return ProfileMatch(
             kind="nfm_voice",
             sub_label="NFM 语音",
@@ -1223,7 +1246,7 @@ def _match_nfm_voice(f: SignalFeatures) -> Optional[ProfileMatch]:
             score_delta=1.40,
             reason={
                 "sign": "+",
-                "text": f"识别为窄带调频信号（恒包络 CV {f.env_cv:.2f}，瞬频偏移 ±{f.inst_freq_mad_hz:.0f} Hz，带宽 {f.obw_hz / 1000.0:.1f} kHz）",
+                "text": f"识别为窄带调频信号（包络 CV {f.env_cv:.2f}，AM/包络比 {am_ratio:.2f}，瞬频偏移 ±{f.inst_freq_mad_hz:.0f} Hz）",
             },
             track_narrow_drift=True,
         )
@@ -1245,6 +1268,10 @@ def _match_cw_morse(f: SignalFeatures) -> Optional[ProfileMatch]:
 
 def _match_am_voice(f: SignalFeatures) -> Optional[ProfileMatch]:
     if not f.has_iq:
+        return None
+    # AM voice must have negligible FM deviation; otherwise an NFM signal with
+    # residual envelope ripple would satisfy the AM envelope thresholds too.
+    if f.inst_freq_std_hz >= 130.0 or f.inst_freq_mad_hz >= 100.0:
         return None
     has_am_carrier = (f.bw_6db_hz <= 3_500.0 and f.carrier_dominance >= 0.28) or (
         f.obw_hz <= 12_000.0 and f.inst_freq_mad_hz < 950.0
@@ -1671,6 +1698,8 @@ def _pack_result(
             "env_cv": mod.get("env_cv", 0.0),
             "am_mod_index": mod.get("am_mod_index", 0.0),
             "inst_freq_mad_hz": mod.get("inst_freq_mad_hz", 0.0),
+            "inst_freq_std_hz": mod.get("inst_freq_std_hz", 0.0),
+            "inst_freq_span_hz": mod.get("inst_freq_span_hz", 0.0),
             "freq_jitter_hz": mod.get("freq_jitter_hz", 0.0),
             "band_label": bp_chk.get("band_label"),
         },

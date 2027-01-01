@@ -5,9 +5,9 @@ and external Agents. Instead of mirroring Web UI menus into hundreds of parallel
 subcommands, this module exposes three ultra-thin commands with automatic `.litesdr.lock`
 port discovery and compact JSON output:
 
-  ./LiteSDR schema                                  # Discover all endpoints, fields & enums in 1 call
-  ./LiteSDR status                                  # Compact runtime state + local data paths
-  ./LiteSDR call [GET|POST] <path> [k=v ...]        # Invoke any API endpoint directly
+  ./LiteSDR.sh schema                                  # Discover all endpoints, fields & enums in 1 call
+  ./LiteSDR.sh status                                  # Compact runtime state + local data paths
+  ./LiteSDR.sh call [GET|POST] <path> [k=v ...]        # Invoke any API endpoint directly
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ class LiteSDRClient:
             reason = getattr(exc, "reason", exc)
             raise CLIError(
                 f"无法连接到 LiteSDR 服务 ({self.base_url}): {reason}"
-                "（请确认 ./LiteSDR 已启动，或通过 --url / LITESDR_URL 指定地址）"
+                "（请确认 ./LiteSDR.sh 已启动，或通过 --url / LITESDR_URL 指定地址）"
             ) from None
         except TimeoutError:
             raise CLIError(f"请求超时 ({eff_timeout:.0f}s): {method.upper()} {rel}") from None
@@ -178,12 +178,12 @@ def _cmd_status(args: argparse.Namespace, leading: dict[str, Any]) -> int:
 def _cmd_call(args: argparse.Namespace, leading: dict[str, Any]) -> int:
     tokens = list(args.tokens)
     if not tokens:
-        raise CLIError("缺少请求路径，例如: ./LiteSDR call GET /api/state compact=1 或 ./LiteSDR call POST /api/tune text=433.92M")
+        raise CLIError("缺少请求路径，例如: ./LiteSDR.sh call GET /api/state compact=1 或 ./LiteSDR.sh call POST /api/tune text=433.92M")
 
     first_u = tokens[0].upper()
     if first_u in ("GET", "POST"):
         if len(tokens) < 2:
-            raise CLIError(f"缺少 API 路径: ./LiteSDR call {first_u} <path>")
+            raise CLIError(f"缺少 API 路径: ./LiteSDR.sh call {first_u} <path>")
         method = first_u
         path = tokens[1]
         kv_tokens = tokens[2:]

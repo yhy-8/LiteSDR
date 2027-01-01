@@ -424,14 +424,14 @@ class AgentSchemaAndThinCliTest(unittest.TestCase):
                 self.assertEqual(rc, 0, err)
                 self.assertIn("tuned_hz", json.loads(out))
 
-                # Duplicate `./LiteSDR --no-browser` exits 1 without spawning a second server
+                # Duplicate `./LiteSDR.sh --no-browser` exits 1 without spawning a second server
                 with mock.patch("litesdr.app.InstanceLock", return_value=InstanceLock(lock_path)):
                     rc, _out, err = _run_cli(["--no-browser"])
                 self.assertEqual(rc, 1)
                 self.assertIn("已在运行", err)
                 self.assertIn(self.base_url, err)
 
-                # Duplicate interactive `./LiteSDR` opens existing UI URL and exits 0
+                # Duplicate interactive `./LiteSDR.sh` opens existing UI URL and exits 0
                 with mock.patch("litesdr.app.InstanceLock", return_value=InstanceLock(lock_path)), mock.patch(
                     "litesdr.app._open_browser_quietly"
                 ) as m_open:
@@ -557,7 +557,7 @@ class ConnectedControlAndWebAudioTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertFalse(json.loads(out)["sentinel"]["running"])
 
-        # `./LiteSDR info --url ...` queries the target daemon directly WITHOUT touching local USB
+        # `./LiteSDR.sh info --url ...` queries the target daemon directly WITHOUT touching local USB
         with mock.patch("litesdr.sdr_device.open_sdr", side_effect=AssertionError("must not probe local USB when --url is given")):
             rc, out, err = _run_cli(["info", "--url", self.base_url])
             self.assertEqual(rc, 0, err)
